@@ -42,6 +42,9 @@ class _CriarFrotaScreenState extends State<CriarFrotaScreen> {
   final SupabaseService _supabase = SupabaseService();
   String? _selectedGerenteId;
   List<VeiculoItem> veiculos = [];
+
+  Widget _ocupaEspacoDaLista({required Widget child}) =>
+      (!_isLoading && veiculos.isEmpty) ? child : Expanded(child: child);
   List<UsuarioModel> _gerentes = [];
   bool _isLoading = true;
   bool _isSubmitting = false;
@@ -616,8 +619,9 @@ class _CriarFrotaScreenState extends State<CriarFrotaScreen> {
               ),
               const SizedBox(height: 8),
               
-              // 5. LISTA DE VEÍCULOS (Expanded)
-              Expanded(
+              // 5. LISTA DE VEÍCULOS: ocupa o espaço livre; sem veículos, só o
+              // tamanho da mensagem (sem uma caixa branca enorme vazia).
+              _ocupaEspacoDaLista(
                 child: Container(
                   decoration: BoxDecoration(
                     color: Colors.white,

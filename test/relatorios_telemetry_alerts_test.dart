@@ -176,11 +176,11 @@ void main() {
       // Telemetria Recente da Frota - Fleet Context
       expect(find.text('Telemetria Recente da Frota'), findsOneWidget);
       expect(find.text('Temperatura Média'), findsOneWidget);
-      expect(find.text('4.8°C'), findsOneWidget);
+      expect(find.text('4,8°C'), findsOneWidget);
       expect(find.text('Umidade Média'), findsOneWidget);
       expect(find.text('60%'), findsOneWidget);
       expect(find.text('Pico de Vibração'), findsOneWidget);
-      expect(find.text('0.22 m/s²'), findsOneWidget);
+      expect(find.text('0,22 m/s²'), findsOneWidget);
       expect(find.text('Menor Bateria'), findsOneWidget);
       expect(find.text('94%'), findsOneWidget);
       expect(find.textContaining('BRA2E19'), findsWidgets);
@@ -192,9 +192,9 @@ void main() {
       expect(find.text('Temperatura acima do limite'), findsOneWidget);
       expect(find.text('Resolvido'), findsOneWidget);
       expect(find.text('Pendente'), findsOneWidget);
-      expect(find.textContaining('Registrado: 2.4 m/s²'), findsOneWidget);
-      expect(find.textContaining('Limite: 2.0 m/s²'), findsOneWidget);
-      expect(find.textContaining('Registrado: 9.1°C'), findsOneWidget);
+      expect(find.textContaining('Registrado: 2,4 m/s²'), findsOneWidget);
+      expect(find.textContaining('Limite: 2 m/s²'), findsOneWidget);
+      expect(find.textContaining('Registrado: 9,1°C'), findsOneWidget);
 
       // Export button is present
       expect(find.text('Exportar PDF'), findsOneWidget);
@@ -245,11 +245,11 @@ void main() {
 
       expect(find.text('Telemetria Recente'), findsOneWidget);
       expect(find.text('Temperatura'), findsWidgets);
-      expect(find.text('5.2°C'), findsOneWidget);
+      expect(find.text('5,2°C'), findsOneWidget);
       expect(find.text('Umidade'), findsWidgets);
       expect(find.text('58%'), findsOneWidget);
       expect(find.text('Vibração'), findsWidgets);
-      expect(find.text('0.22 m/s²'), findsOneWidget);
+      expect(find.text('0,22 m/s²'), findsOneWidget);
       expect(find.text('Bateria & Porta'), findsOneWidget);
       expect(find.text('94%'), findsOneWidget);
       expect(find.text('Porta fechada'), findsOneWidget);

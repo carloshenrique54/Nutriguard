@@ -178,7 +178,7 @@ class _ListarDispositivosScreenState extends State<ListarDispositivosScreen> {
                   children: [
                     Expanded(
                       child: Text(
-                        _currentFrota != null ? 'Dispositivos — ${_currentFrota!.nome ?? "Frota"}' : 'Listar dispositivos',
+                        _currentFrota != null ? 'Dispositivos' : 'Listar dispositivos',
                         style: const TextStyle(
                           fontSize: 22,
                           fontWeight: FontWeight.w800,
@@ -595,148 +595,161 @@ class DeviceCard extends StatelessWidget {
           borderRadius: BorderRadius.circular(12),
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Row(
-              children: [
-                Hero(
-                  tag: 'device_icon_${device.id}',
-                  child: Container(
-                    width: 60,
-                    height: 60,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFC8E569),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    alignment: Alignment.center,
-                    child: const Icon(
-                      Icons.local_shipping_outlined,
-                      color: Color(0xFF333333),
-                      size: 32,
-                    ),
+            padding: const EdgeInsets.all(14),
+            // Tela estreita (celular): botões numa linha embaixo, para o nome,
+            // o veículo e o operador usarem a largura toda.
+            child: LayoutBuilder(builder: (context, c) {
+              final icone = Hero(
+                tag: 'device_icon_${device.id}',
+                child: Container(
+                  width: 60,
+                  height: 60,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFC8E569),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  alignment: Alignment.center,
+                  child: const Icon(
+                    Icons.local_shipping_outlined,
+                    color: Color(0xFF333333),
+                    size: 32,
                   ),
                 ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Hero(
-                        tag: 'device_title_${device.id}',
-                        child: Material(
-                          color: Colors.transparent,
-                          child: Text(
-                            device.nomeDispositivo ?? 'Sem Nome',
-                            style: const TextStyle(
-                              color: Colors.black,
-                              fontWeight: FontWeight.w800,
-                              fontSize: 16,
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      if (device.modeloVeiculo != null && device.modeloVeiculo!.isNotEmpty) ...[
-                        Row(
-                          children: [
-                            const Icon(Icons.directions_car, size: 14, color: Color(0xFFC23147)),
-                            const SizedBox(width: 4),
-                            Expanded(
-                              child: Text(
-                                '${device.modeloVeiculo}${device.placaVeiculo != null && device.placaVeiculo!.isNotEmpty ? " • ${device.placaVeiculo}" : ""}',
-                                style: const TextStyle(
-                                  color: Color(0xFF333333),
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 12,
-                                ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 2),
-                      ],
-                      Text(
-                        'Operador: $operatorName',
-                        style: const TextStyle(
-                          color: Colors.grey,
-                          fontSize: 12,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (frotaName != null && frotaName!.isNotEmpty)
-                        Text(
-                          'Frota: $frotaName',
-                          style: TextStyle(
-                            color: Colors.grey.shade600,
-                            fontSize: 11,
+              );
+              final info = Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Hero(
+                      tag: 'device_title_${device.id}',
+                      child: Material(
+                        color: Colors.transparent,
+                        child: Text(
+                          device.nomeDispositivo ?? 'Sem Nome',
+                          style: const TextStyle(
+                            color: Colors.black,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 16,
                           ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    if (device.modeloVeiculo != null && device.modeloVeiculo!.isNotEmpty) ...[
+                      Row(
+                        children: [
+                          const Icon(Icons.directions_car, size: 14, color: Color(0xFFC23147)),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              '${device.modeloVeiculo}${device.placaVeiculo != null && device.placaVeiculo!.isNotEmpty ? " • ${device.placaVeiculo}" : ""}',
+                              style: const TextStyle(
+                                color: Color(0xFF333333),
+                                fontWeight: FontWeight.w600,
+                                fontSize: 12,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
                     ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (onToken != null) ...[
-                          IconButton(
-                            icon: const Icon(Icons.key_outlined, color: Color(0xFF4A4A4A), size: 20),
-                            tooltip: 'Token do dispositivo',
-                            onPressed: onToken,
-                            constraints: const BoxConstraints(),
-                            padding: EdgeInsets.zero,
-                          ),
-                          const SizedBox(width: 8),
-                        ],
-                        if (onEdit != null) ...[
-                          IconButton(
-                            icon: const Icon(Icons.edit_outlined, color: Color(0xFF4A4A4A), size: 20),
-                            onPressed: onEdit,
-                            constraints: const BoxConstraints(),
-                            padding: EdgeInsets.zero,
-                          ),
-                          const SizedBox(width: 8),
-                        ],
-                        IconButton(
-                          icon: const Icon(Icons.delete_outline, color: Color(0xFFC23147), size: 20),
-                          onPressed: onDelete,
-                          constraints: const BoxConstraints(),
-                          padding: EdgeInsets.zero,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    ElevatedButton.icon(
-                      onPressed: onTap,
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFFC23147),
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                        elevation: 0,
+                    Text(
+                      'Operador: $operatorName',
+                      style: const TextStyle(
+                        color: Colors.grey,
+                        fontSize: 12,
                       ),
-                      icon: const Icon(Icons.arrow_forward, size: 14, color: Colors.white),
-                      label: const Text(
-                        'Ver mais',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (frotaName != null && frotaName!.isNotEmpty)
+                      Text(
+                        'Frota: $frotaName',
                         style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 12,
+                          color: Colors.grey.shade600,
+                          fontSize: 11,
                         ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
-                    ),
                   ],
                 ),
-              ],
-            ),
+              );
+              final botoes = Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (onToken != null) ...[
+                    IconButton(
+                      icon: const Icon(Icons.key_outlined, color: Color(0xFF4A4A4A), size: 20),
+                      tooltip: 'Token do dispositivo',
+                      onPressed: onToken,
+                      constraints: const BoxConstraints(),
+                      padding: EdgeInsets.zero,
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  if (onEdit != null) ...[
+                    IconButton(
+                      icon: const Icon(Icons.edit_outlined, color: Color(0xFF4A4A4A), size: 20),
+                      onPressed: onEdit,
+                      constraints: const BoxConstraints(),
+                      padding: EdgeInsets.zero,
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  IconButton(
+                    icon: const Icon(Icons.delete_outline, color: Color(0xFFC23147), size: 20),
+                    onPressed: onDelete,
+                    constraints: const BoxConstraints(),
+                    padding: EdgeInsets.zero,
+                  ),
+                ],
+              );
+              final verMais = ElevatedButton.icon(
+                onPressed: onTap,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFC23147),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                  elevation: 0,
+                ),
+                icon: const Icon(Icons.arrow_forward, size: 14, color: Colors.white),
+                label: const Text(
+                  'Ver mais',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12,
+                  ),
+                ),
+              );
+              if (c.maxWidth < 520) {
+                return Column(
+                  children: [
+                    Row(children: [icone, const SizedBox(width: 12), info]),
+                    const Divider(height: 20),
+                    Row(children: [botoes, const Spacer(), verMais]),
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  icone,
+                  const SizedBox(width: 16),
+                  info,
+                  const SizedBox(width: 8),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [botoes, const SizedBox(height: 8), verMais],
+                  ),
+                ],
+              );
+            }),
           ),
         ),
       ),

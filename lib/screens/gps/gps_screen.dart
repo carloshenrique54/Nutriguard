@@ -195,35 +195,28 @@ class _GpsScreenState extends State<GpsScreen> with OuveTempoReal {
     try {
       final ids = _dispositivos.map((d) => d.id).toList();
       final agora = DateTime.now();
-      // Primeiro ciclo: histórico de 30 dias. Ciclos seguintes: apenas o que chegou
-      // desde a última atualização (com folga), mesclado às posições já conhecidas.
+      // Primeiro ciclo: só a última medição de cada veículo, em paralelo (o mapa
+      // precisa apenas da posição atual; buscar 30 dias de todos levava ~6 s).
+      // Ciclos seguintes: apenas o que chegou desde a última atualização.
       final primeiroCiclo = _lastRefreshAt == null;
-      final inicio = primeiroCiclo
-          ? agora.subtract(const Duration(days: 30))
-          : _lastRefreshAt!.subtract(const Duration(minutes: 2));
-
-      final medicoes = await _supabase.getMedicoesFiltro(ids, inicio, agora);
-
       final Map<String, MedicaoModel> latest = primeiroCiclo ? {} : Map.of(_latestMedicoes);
-      for (final m in medicoes) {
-        final id = m.idDispositivo;
-        if (m.latitude != null && m.longitude != null && id != null) {
-          final atual = latest[id];
-          if (atual == null || m.registradoEm!.isAfter(atual.registradoEm!)) {
-            latest[id] = m;
-          }
-        }
-      }
 
-      // Fallback (apenas no primeiro ciclo): dispositivos sem medição no período
-      // buscam a última medição direta, todos em paralelo.
       if (primeiroCiclo) {
-        final faltantes = _dispositivos.where((d) => !latest.containsKey(d.id)).toList();
-        final diretas = await Future.wait(faltantes.map((d) => _supabase.getLatestMedicao(d.id)));
-        for (var i = 0; i < faltantes.length; i++) {
-          final mDirect = diretas[i];
-          if (mDirect != null && mDirect.latitude != null && mDirect.longitude != null) {
-            latest[faltantes[i].id] = mDirect;
+        final ultimas = await Future.wait(_dispositivos.map((d) => _supabase.getLatestMedicao(d.id)));
+        for (var i = 0; i < _dispositivos.length; i++) {
+          final m = ultimas[i];
+          if (m != null && m.latitude != null && m.longitude != null) latest[_dispositivos[i].id] = m;
+        }
+      } else {
+        final inicio = _lastRefreshAt!.subtract(const Duration(minutes: 2));
+        final medicoes = await _supabase.getMedicoesFiltro(ids, inicio, agora);
+        for (final m in medicoes) {
+          final id = m.idDispositivo;
+          if (m.latitude != null && m.longitude != null && id != null) {
+            final atual = latest[id];
+            if (atual == null || m.registradoEm!.isAfter(atual.registradoEm!)) {
+              latest[id] = m;
+            }
           }
         }
       }

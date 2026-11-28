@@ -313,11 +313,15 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
     if (_viagens.isEmpty) {
       _tempoMedioViagem = 0;
     } else {
+      // Média das viagens já encerradas (as em andamento ainda não têm duração
+      // final); sem nenhuma encerrada, usa todas.
+      final encerradas = _viagens.where((v) => !v.ativa).toList();
+      final base = encerradas.isNotEmpty ? encerradas : _viagens;
       int totalDuracao = 0;
-      for (var v in _viagens) {
+      for (var v in base) {
         totalDuracao += v.duracaoMinutos;
       }
-      _tempoMedioViagem = totalDuracao ~/ _viagens.length;
+      _tempoMedioViagem = totalDuracao ~/ base.length;
     }
   }
 
@@ -1157,7 +1161,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                     fontSize: 10,
                     fontWeight: FontWeight.w500,
                   ),
-                  maxLines: 1,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
                 const SizedBox(height: 2),
@@ -1253,23 +1257,23 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
     // Parâmetros dos cards adaptados para Frota vs Veículo Específico
     final String tempTitle = isFleet ? 'Temperatura Média' : 'Temperatura';
     final String tempStr = isFleet
-        ? (avgTemp != null ? '${avgTemp.toStringAsFixed(1)}°C' : (latestMed?.temperatura != null ? '${latestMed!.temperatura!.toStringAsFixed(1)}°C' : '--'))
-        : (latestMed?.temperatura != null ? '${latestMed!.temperatura!.toStringAsFixed(1)}°C' : '--');
+        ? (avgTemp != null ? '${avgTemp.toStringAsFixed(1).replaceAll('.', ',')}°C' : (latestMed?.temperatura != null ? '${latestMed!.temperatura!.toStringAsFixed(1).replaceAll('.', ',')}°C' : '--'))
+        : (latestMed?.temperatura != null ? '${latestMed!.temperatura!.toStringAsFixed(1).replaceAll('.', ',')}°C' : '--');
     final String tempSub = isFleet
-        ? (minTemp != null && maxTemp != null ? 'Mín ${minTemp.toStringAsFixed(0)}° / Máx ${maxTemp.toStringAsFixed(0)}° (Frota)' : 'Média consolidada')
-        : (avgTemp != null ? 'Méd: ${avgTemp.toStringAsFixed(1)}° (Mín ${minTemp!.toStringAsFixed(0)}° / Máx ${maxTemp!.toStringAsFixed(0)}°)' : 'Sem dados');
+        ? (minTemp != null && maxTemp != null ? 'Mín ${minTemp.toStringAsFixed(0).replaceAll('.', ',')}° / Máx ${maxTemp.toStringAsFixed(0).replaceAll('.', ',')}° (Frota)' : 'Média consolidada')
+        : (avgTemp != null ? 'Méd: ${avgTemp.toStringAsFixed(1).replaceAll('.', ',')}° (Mín ${minTemp!.toStringAsFixed(0).replaceAll('.', ',')}° / Máx ${maxTemp!.toStringAsFixed(0).replaceAll('.', ',')}°)' : 'Sem dados');
 
     final String umidTitle = isFleet ? 'Umidade Média' : 'Umidade';
     final String umidStr = isFleet
-        ? (avgUmid != null ? '${avgUmid.toStringAsFixed(0)}%' : (latestMed?.umidade != null ? '${latestMed!.umidade!.toStringAsFixed(0)}%' : '--'))
-        : (latestMed?.umidade != null ? '${latestMed!.umidade!.toStringAsFixed(0)}%' : '--');
-    final String umidSub = isFleet ? 'Consolidado da frota' : (avgUmid != null ? 'Média no período: ${avgUmid.toStringAsFixed(0)}%' : 'Sem dados');
+        ? (avgUmid != null ? '${avgUmid.toStringAsFixed(0).replaceAll('.', ',')}%' : (latestMed?.umidade != null ? '${latestMed!.umidade!.toStringAsFixed(0).replaceAll('.', ',')}%' : '--'))
+        : (latestMed?.umidade != null ? '${latestMed!.umidade!.toStringAsFixed(0).replaceAll('.', ',')}%' : '--');
+    final String umidSub = isFleet ? 'Consolidado da frota' : (avgUmid != null ? 'Média no período: ${avgUmid.toStringAsFixed(0).replaceAll('.', ',')}%' : 'Sem dados');
 
     final String vibTitle = isFleet ? 'Pico de Vibração' : 'Vibração';
     final String vibStr = isFleet
-        ? (maxVib != null ? '${maxVib.toStringAsFixed(2)} m/s²' : (latestMed?.vibracao != null ? '${latestMed!.vibracao!.toStringAsFixed(2)} m/s²' : '--'))
-        : (latestMed?.vibracao != null ? '${latestMed!.vibracao!.toStringAsFixed(2)} m/s²' : '--');
-    final String vibSub = isFleet ? 'Maior impacto na frota' : (maxVib != null ? 'Pico máx: ${maxVib.toStringAsFixed(2)} m/s²' : 'Estável');
+        ? (maxVib != null ? '${maxVib.toStringAsFixed(2).replaceAll('.', ',')} m/s²' : (latestMed?.vibracao != null ? '${latestMed!.vibracao!.toStringAsFixed(2).replaceAll('.', ',')} m/s²' : '--'))
+        : (latestMed?.vibracao != null ? '${latestMed!.vibracao!.toStringAsFixed(2).replaceAll('.', ',')} m/s²' : '--');
+    final String vibSub = isFleet ? 'Maior impacto na frota' : (maxVib != null ? 'Pico máx: ${maxVib.toStringAsFixed(2).replaceAll('.', ',')} m/s²' : 'Estável');
 
     final String batTitle = isFleet ? 'Menor Bateria' : 'Bateria & Porta';
     final String batStr = isFleet
@@ -2501,14 +2505,14 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                     ] else if (o.valorRegistrado != null) ...[
                       const SizedBox(width: 6),
                       Text(
-                        '• Registrado: ${o.valorRegistrado}$unit',
+                        '• Registrado: ${AlertaFormatacao.numero(o.valorRegistrado!)}$unit',
                         style: const TextStyle(fontSize: 11, color: Color(0xFF555555)),
                       ),
                     ],
                     if (o.limiteConfigurado != null) ...[
                       const SizedBox(width: 4),
                       Text(
-                        '(Limite: ${o.limiteConfigurado}$unit)',
+                        '(Limite: ${AlertaFormatacao.numero(o.limiteConfigurado!)}$unit)',
                         style: const TextStyle(fontSize: 10.5, color: Color(0xFF888888)),
                       ),
                     ],

@@ -392,7 +392,8 @@ class _HistoricoScreenState extends State<HistoricoScreen> with OuveTempoReal {
     // (Antes eram exibidos alertas fictícios de demonstração.)
 
     // Sort items chronologically
-    items.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    // Mais recentes primeiro: o que acabou de acontecer aparece no topo.
+    items.sort((a, b) => b.timestamp.compareTo(a.timestamp));
 
     // Group items by time string header
     final Map<String, List<HistoricoItem>> groupedMap = {};
@@ -829,8 +830,10 @@ class _HistoricoScreenState extends State<HistoricoScreen> with OuveTempoReal {
     return const Padding(
       padding: EdgeInsets.symmetric(vertical: 6.0),
       child: Center(
+        // A lista vai do mais novo (topo) ao mais antigo: a seta aponta para o
+        // evento seguinte no tempo.
         child: Icon(
-          Icons.arrow_downward,
+          Icons.arrow_upward,
           color: Color(0xFFC23147),
           size: 16,
         ),

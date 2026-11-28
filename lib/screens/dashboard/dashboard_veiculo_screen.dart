@@ -349,6 +349,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> with Ou
     if (_userRole == 'admin' && _selectedDevice == null) {
       return ResponsiveContentWrapper(
         maxWidth: 700,
+        centralizarVertical: true,
         child: _buildNoDeviceSelectedAdmin(),
       );
     }
@@ -357,6 +358,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> with Ou
     if (_accessibleDevices.isEmpty && _selectedDevice == null) {
       return ResponsiveContentWrapper(
         maxWidth: 700,
+        centralizarVertical: true,
         child: _buildEmptyState(),
       );
     }

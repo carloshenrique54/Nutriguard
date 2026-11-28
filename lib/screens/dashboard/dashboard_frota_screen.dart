@@ -305,6 +305,7 @@ class _DashboardFrotaScreenState extends State<DashboardFrotaScreen> with OuveTe
     if (_frotas.isEmpty && _userRole == 'gerente') {
       return ResponsiveContentWrapper(
         maxWidth: 700,
+        centralizarVertical: true,
         child: _buildEmptyFrotaGerente(),
       );
     }
@@ -313,6 +314,7 @@ class _DashboardFrotaScreenState extends State<DashboardFrotaScreen> with OuveTe
     if (_frotas.isEmpty && _userRole == 'admin') {
       return ResponsiveContentWrapper(
         maxWidth: 700,
+        centralizarVertical: true,
         child: _buildEmptyFrotasAdmin(),
       );
     }
@@ -321,6 +323,7 @@ class _DashboardFrotaScreenState extends State<DashboardFrotaScreen> with OuveTe
     if (_selectedFrota == null && _userRole == 'admin') {
       return ResponsiveContentWrapper(
         maxWidth: 700,
+        centralizarVertical: true,
         child: _buildNoFrotaSelectedAdmin(),
       );
     }
@@ -329,6 +332,7 @@ class _DashboardFrotaScreenState extends State<DashboardFrotaScreen> with OuveTe
     if (_selectedFrota != null && _dispositivos.isEmpty) {
       return ResponsiveContentWrapper(
         maxWidth: 700,
+        centralizarVertical: true,
         child: _buildEmptyFrotaDevices(context),
       );
     }
@@ -1191,8 +1195,8 @@ class _DashboardFrotaScreenState extends State<DashboardFrotaScreen> with OuveTe
                         children: [
                           const Text(
                             'Veículos em viagem',
-                            style: TextStyle(fontSize: 11, color: Colors.black54, fontWeight: FontWeight.w500),
-                            maxLines: 1,
+                            style: TextStyle(fontSize: 11, color: Colors.black54, fontWeight: FontWeight.w500, height: 1.15),
+                            maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                           ),
                           Text(
