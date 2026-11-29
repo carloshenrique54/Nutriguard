@@ -52,7 +52,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> with Ou
   /// Há leitura do sensor nos últimos 5 minutos (telemetria de fato chegando).
   bool get _telemetriaRecente {
     final r = _latestMedicao?.registradoEm;
-    return r != null && DateTime.now().difference(r).inMinutes < 5;
+    return r != null && RelogioServidor.agora().difference(r).inMinutes < 5;
   }
   TripInfo? _currentTripInfo;
   UsuarioModel? _currentPerfil;
@@ -1197,7 +1197,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> with Ou
     if (_userRole == 'operador' && !_hasActiveTrip) {
       lastTimeStr = 'Não iniciada';
     } else if (med?.registradoEm != null) {
-      final diff = DateTime.now().difference(med!.registradoEm!);
+      final diff = RelogioServidor.agora().difference(med!.registradoEm!);
       if (diff.inMinutes < 60) {
         lastTimeStr = '${diff.inMinutes <= 0 ? 1 : diff.inMinutes} minuto(s) atrás';
       } else if (diff.inHours < 24) {

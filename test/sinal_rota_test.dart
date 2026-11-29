@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:nutriguard1/services/rota_service.dart';
+import 'package:nutriguard1/services/tempo_real_service.dart';
 import 'package:nutriguard1/widgets/selo_sinal_sensor.dart';
 
 void main() {
@@ -75,6 +76,24 @@ void main() {
       expect(rota.pelasRuas, isFalse);
       expect(rota.pontos, [a, b]);
       expect(RotaService.instancia.emCache(a, b), isNull);
+    });
+  });
+
+  group('RelogioServidor', () {
+    tearDown(() => RelogioServidor.diferenca = Duration.zero);
+
+    test('relógio do computador 60 s adiantado não derruba o selo', () {
+      // Computador 60 s adiantado: a leitura feita há 3 s (hora do servidor)
+      // parece ter 63 s pelo relógio local.
+      final leitura = DateTime.now().subtract(const Duration(seconds: 63));
+      expect(SinalSensor.conectado(leitura), isFalse); // sem correção: "desconectado"
+      RelogioServidor.diferenca = const Duration(seconds: -60);
+      expect(SinalSensor.conectado(leitura), isTrue); // com a hora do servidor
+    });
+
+    test('diferença pequena (latência) é ignorada', () {
+      RelogioServidor.ajustar(DateTime.now().add(const Duration(milliseconds: 800)));
+      expect(RelogioServidor.agora().difference(DateTime.now()).inSeconds.abs(), lessThan(1));
     });
   });
 }

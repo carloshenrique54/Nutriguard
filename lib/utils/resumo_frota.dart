@@ -1,4 +1,5 @@
 import '../models/models.dart';
+import '../services/tempo_real_service.dart';
 import 'alerta_formatacao.dart';
 
 /// Números do painel da frota calculados a partir das leituras reais
@@ -90,7 +91,7 @@ class ResumoFrota {
   /// "agora mesmo", "5 minuto(s) atrás", "3h atrás", "2 dia(s) atrás".
   static String tempoDesde(DateTime? quando, {DateTime? agora}) {
     if (quando == null) return 'Sem leituras';
-    final diff = (agora ?? DateTime.now()).difference(quando);
+    final diff = (agora ?? RelogioServidor.agora()).difference(quando);
     if (diff.inMinutes < 1) return 'agora mesmo';
     if (diff.inMinutes < 60) return '${diff.inMinutes} minuto(s) atrás';
     if (diff.inHours < 24) return '${diff.inHours}h atrás';

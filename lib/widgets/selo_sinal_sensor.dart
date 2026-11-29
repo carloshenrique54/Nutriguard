@@ -2,13 +2,15 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../services/tempo_real_service.dart';
+
 /// Situação da conexão do sensor (ESP32/Wokwi) a partir da última leitura.
 class SinalSensor {
   /// O ESP32 envia a cada 5 s; sem leitura há 20 s (4 envios perdidos) = desconectado.
   static const limite = Duration(seconds: 20);
 
   static bool conectado(DateTime? ultima, {DateTime? agora}) =>
-      ultima != null && (agora ?? DateTime.now()).difference(ultima) < limite;
+      ultima != null && (agora ?? RelogioServidor.agora()).difference(ultima) < limite;
 
   static String _ha(Duration d) {
     if (d.inSeconds < 60) return '${d.inSeconds < 0 ? 0 : d.inSeconds} s';
@@ -19,7 +21,7 @@ class SinalSensor {
 
   static String descricao(DateTime? ultima, {DateTime? agora}) {
     if (ultima == null) return 'Sensor nunca enviou dados';
-    final d = (agora ?? DateTime.now()).difference(ultima);
+    final d = (agora ?? RelogioServidor.agora()).difference(ultima);
     return conectado(ultima, agora: agora)
         ? 'Sensor conectado · leitura há ${_ha(d)}'
         : 'Sensor desconectado · última leitura há ${_ha(d)}';

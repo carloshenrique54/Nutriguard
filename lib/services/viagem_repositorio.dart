@@ -154,7 +154,9 @@ class ViagemRepositorioSupabase implements ViagemRepositorio {
       'id,id_dispositivo,id_operador,destino,destino_latitude,destino_longitude,status,'
       'iniciado_em,finalizado_em,duracao_minutos,observacoes,Dispositivos(placa_veiculo,modelo_veiculo)';
 
-  Future<ViagemRegistro?> _uma(String coluna, String valor) async {
+  /// [lancarErro]: no encerramento, falha de rede não pode virar "nenhuma
+  /// viagem aberta" (o app diria que finalizou com a viagem ainda aberta).
+  Future<ViagemRegistro?> _uma(String coluna, String valor, {bool lancarErro = false}) async {
     if (valor.trim().isEmpty) return null;
     try {
       final row = await _db
@@ -168,6 +170,7 @@ class ViagemRepositorioSupabase implements ViagemRepositorio {
       return row == null ? null : ViagemRegistro.fromJson(row);
     } catch (e) {
       debugPrint('viagens: falha ao consultar viagem ativa ($coluna): $e');
+      if (lancarErro) rethrow;
       return null;
     }
   }
@@ -245,7 +248,7 @@ class ViagemRepositorioSupabase implements ViagemRepositorio {
 
   @override
   Future<void> encerrar(String operadorId, {String? observacoes}) async {
-    final ativa = await ativaDoOperador(operadorId);
+    final ativa = await _uma('id_operador', operadorId, lancarErro: true);
     if (ativa == null) return;
     final agora = DateTime.now();
     await _db

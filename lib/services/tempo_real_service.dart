@@ -15,6 +15,25 @@ class EventoTempoReal {
   bool doDispositivo(Iterable<String> ids) => idDispositivo == null || ids.contains(idDispositivo);
 }
 
+/// Hora do servidor estimada no aparelho. As leituras têm o horário do banco;
+/// se o relógio do computador estiver errado (rede que bloqueia a sincronização
+/// de hora), "conectado há 3 s" viraria "desconectado". Cada evento do Realtime
+/// traz o horário do banco e corrige a diferença.
+class RelogioServidor {
+  static Duration _diferenca = Duration.zero;
+
+  static DateTime agora() => DateTime.now().add(_diferenca);
+
+  @visibleForTesting
+  static set diferenca(Duration d) => _diferenca = d;
+
+  static void ajustar(DateTime horaDoServidor) {
+    final d = horaDoServidor.toUtc().difference(DateTime.now().toUtc());
+    // Ignora diferenças pequenas (latência da rede).
+    _diferenca = d.abs() < const Duration(seconds: 2) ? Duration.zero : d;
+  }
+}
+
 /// Atualização em tempo real pelo Supabase Realtime (websocket), como no
 /// AeroCar. O RLS vale também aqui: cada usuário só recebe eventos dos
 /// veículos que pode ver. As telas mantêm uma consulta periódica de reserva,
@@ -55,6 +74,7 @@ class TempoRealService {
     _usuarioDoCanal = uid;
 
     void emitir(PostgresChangePayload p) {
+      RelogioServidor.ajustar(p.commitTimestamp);
       final reg = p.newRecord.isNotEmpty ? p.newRecord : p.oldRecord;
       eventos.value = EventoTempoReal(p.table, reg['id_dispositivo']?.toString(), DateTime.now());
     }
