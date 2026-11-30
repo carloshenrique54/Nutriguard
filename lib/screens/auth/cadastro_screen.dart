@@ -3,6 +3,7 @@ import 'package:mask_text_input_formatter/mask_text_input_formatter.dart';
 import '../../widgets/auth_components.dart';
 import '../../services/supabase_service.dart';
 import '../../services/trip_service.dart';
+import '../../utils/validacao_auth.dart';
 
 class CadastroScreen extends StatefulWidget {
   const CadastroScreen({super.key});
@@ -13,6 +14,7 @@ class CadastroScreen extends StatefulWidget {
 
 class _CadastroScreenState extends State<CadastroScreen> {
   final _nomeCtrl = TextEditingController();
+  final _empresaCtrl = TextEditingController();
   final _emailCtrl = TextEditingController();
   final _senhaCtrl = TextEditingController();
   final _confirmaSenhaCtrl = TextEditingController();
@@ -34,9 +36,19 @@ class _CadastroScreenState extends State<CadastroScreen> {
   );
 
   void _cadastrar() async {
-    if (_senhaCtrl.text != _confirmaSenhaCtrl.text) {
+    final erro = ValidacaoAuth.cadastroAdmin(
+      empresa: _empresaCtrl.text,
+      nome: _nomeCtrl.text,
+      email: _emailCtrl.text,
+      senha: _senhaCtrl.text,
+      confirmaSenha: _confirmaSenhaCtrl.text,
+      telefone: _telefoneCtrl.text,
+      cpf: _cpfCtrl.text,
+    );
+    if (erro != null) {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('As senhas não coincidem.'), backgroundColor: Colors.red),
+        SnackBar(content: Text(erro), backgroundColor: Colors.red),
       );
       return;
     }
@@ -47,9 +59,12 @@ class _CadastroScreenState extends State<CadastroScreen> {
         email: _emailCtrl.text.trim(),
         password: _senhaCtrl.text.trim(),
         nome: _nomeCtrl.text.trim(),
+        empresa: _empresaCtrl.text.trim(),
         cpf: _cpfCtrl.text.trim(),
         telefone: _telefoneCtrl.text.trim(),
-        cargo: 'operador', // default
+        // Cadastro público = Administrador (especificação). O cargo final é
+        // definido pela trigger handle_new_user no banco.
+        cargo: 'admin',
       );
 
       final user = response.user;
@@ -62,10 +77,10 @@ class _CadastroScreenState extends State<CadastroScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Cadastro realizado com sucesso!'), backgroundColor: Colors.green),
         );
-        Navigator.pushNamedAndRemoveUntil(context, '/iniciar-viagem', (route) => false);
+        Navigator.pushNamedAndRemoveUntil(context, '/dashboard-frota', (route) => false);
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Cadastro realizado! Faça login para iniciar a viagem.'), backgroundColor: Colors.green),
+          const SnackBar(content: Text('Cadastro realizado! Faça login para acessar o painel administrativo.'), backgroundColor: Colors.green),
         );
         Navigator.pop(context); // Voltar para a tela de login
       }
@@ -89,6 +104,7 @@ class _CadastroScreenState extends State<CadastroScreen> {
   @override
   void dispose() {
     _nomeCtrl.dispose();
+    _empresaCtrl.dispose();
     _emailCtrl.dispose();
     _senhaCtrl.dispose();
     _confirmaSenhaCtrl.dispose();
@@ -120,6 +136,11 @@ class _CadastroScreenState extends State<CadastroScreen> {
                     child: SingleChildScrollView(
                       child: Column(
                         children: [
+                          CustomTextField(
+                            controller: _empresaCtrl,
+                            prefixIcon: Icons.business_outlined,
+                            hintText: "Nome da empresa",
+                          ),
                           CustomTextField(
                             controller: _nomeCtrl,
                             prefixIcon: Icons.person_outline,
@@ -163,12 +184,6 @@ class _CadastroScreenState extends State<CadastroScreen> {
                                   text: "Cadastrar",
                                   onPressed: _cadastrar,
                                 ),
-                          if (!_isLoading) ...[
-                            GoogleButton(
-                              text: "Crie uma conta com o Google",
-                              onPressed: () {},
-                            ),
-                          ],
                           const SizedBox(height: 24),
                           GestureDetector(
                             onTap: () => Navigator.pushNamed(context, '/'),

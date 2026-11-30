@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/models.dart';
 
@@ -11,7 +14,23 @@ class SupabaseService {
   // --- Auth & Users ---
   Future<AuthResponse> signIn(String email, String password) async {
     try {
-      return await _client.auth.signInWithPassword(email: email, password: password);
+      final response = await _client.auth.signInWithPassword(email: email, password: password);
+      final user = response.user;
+      if (user != null) {
+        final meta = user.userMetadata;
+        if (meta != null && meta['cargo'] != null) {
+          final provisional = UsuarioModel(
+            id: user.id,
+            nome: meta['nome']?.toString(),
+            email: user.email,
+            cpf: meta['cpf']?.toString(),
+            telefone: meta['telefone']?.toString(),
+            cargo: meta['cargo']?.toString(),
+          );
+          _cachedPerfil = provisional;
+        }
+      }
+      return response;
     } catch (e) {
       throw Exception(formatarErro(e));
     }
@@ -24,14 +43,18 @@ class SupabaseService {
     required String cpf,
     required String telefone,
     required String cargo,
+    String? empresa,
     DateTime? dataNascimento,
     String? numeroCnh,
     DateTime? validadeCnh,
   }) async {
+    await verificarDadosDisponiveis(email: email, cpf: cpf, telefone: telefone);
+
     final AuthResponse response;
     try {
       // O perfil em "Usuarios" é criado pela trigger on_auth_user_created
-      // (supabase/fix_signup_trigger.sql) a partir deste metadata.
+      // (supabase/multiempresa.sql): sem convite, o cadastro cria uma empresa
+      // nova com este usuário como administrador.
       response = await _client.auth.signUp(
         email: email,
         password: password,
@@ -39,7 +62,7 @@ class SupabaseService {
           'nome': nome,
           'cpf': cpf,
           'telefone': telefone,
-          'cargo': cargo,
+          if (empresa != null && empresa.isNotEmpty) 'empresa': empresa,
           if (dataNascimento != null)
             'data_nascimento': dataNascimento.toIso8601String().split('T').first,
           if (numeroCnh != null && numeroCnh.isNotEmpty)
@@ -55,6 +78,8 @@ class SupabaseService {
     final user = response.user;
     // Se houver sessão (confirmação de e-mail desativada), garante o perfil
     // via upsert direto — idempotente caso a trigger já tenha inserido.
+    // O cargo não é enviado: quem o define é a trigger handle_new_user
+    // (supabase/fix_security_critical.sql), e só o banco decide cargos.
     if (user != null && response.session != null) {
       try {
         final profileData = <String, dynamic>{
@@ -63,7 +88,6 @@ class SupabaseService {
           'email': email,
           'cpf': cpf,
           'telefone': telefone,
-          'cargo': cargo,
         };
         if (dataNascimento != null) {
           profileData['data_nascimento'] = dataNascimento.toIso8601String().split('T').first;
@@ -77,17 +101,20 @@ class SupabaseService {
         await _client.from('Usuarios').upsert(profileData, onConflict: 'id');
       } on PostgrestException catch (e) {
         // A conta já foi criada; a trigger é a fonte principal do perfil.
-        // ignore: avoid_print
-        print('Aviso ao salvar perfil: ${e.message}');
+        debugPrint('Aviso ao salvar perfil: ${e.message}');
       }
     }
     return response;
   }
 
-  /// Cadastra um novo funcionário (gerente, operador ou admin) criando a conta
-  /// em auth.users e garantindo a inserção na tabela public."Usuarios",
-  /// sem sobrescrever ou encerrar a sessão do Administrador atualmente logado.
-  Future<AuthResponse> cadastrarFuncionario({
+  /// Cadastra um novo funcionário (gerente ou operador) na empresa de quem
+  /// está logado, sem encerrar a sessão atual.
+  ///
+  /// Fluxo seguro (supabase/multiempresa.sql): primeiro registramos um convite
+  /// com o e-mail e o cargo (o banco confere se quem convida pode criar esse
+  /// cargo); depois criamos a conta. A trigger de cadastro lê o convite e
+  /// aplica o cargo e a empresa — nada disso é confiado ao app.
+  Future<User> cadastrarFuncionario({
     required String email,
     required String password,
     required String nome,
@@ -100,50 +127,29 @@ class SupabaseService {
   }) async {
     final cleanEmail = email.trim().toLowerCase();
     final cleanCpf = cpf.trim();
-    final cpfDigits = cleanCpf.replaceAll(RegExp(r'\D'), '');
 
-    // 1) Pré-validação com a sessão ativa do Administrador:
-    // Evita erros 500 do banco ao verificar se e-mail ou CPF já existem na tabela Usuarios
+    // 1) Pré-validação: e-mail, CPF e telefone não podem se repetir.
+    await verificarDadosDisponiveis(email: cleanEmail, cpf: cleanCpf, telefone: telefone);
+
+    // 2) Convite: define cargo e empresa do novo funcionário no banco.
     try {
-      final existingUsers = await _client.from('Usuarios').select('id, nome, email, cpf');
-      for (var u in (existingUsers as List)) {
-        final existingEmail = (u['email'] ?? '').toString().trim().toLowerCase();
-        if (existingEmail.isNotEmpty && existingEmail == cleanEmail) {
-          throw Exception('Este e-mail já está cadastrado para outro funcionário.');
-        }
-        final existingCpf = (u['cpf'] ?? '').toString().trim();
-        final existingCpfDigits = existingCpf.replaceAll(RegExp(r'\D'), '');
-        if (existingCpf == cleanCpf || (cpfDigits.isNotEmpty && existingCpfDigits == cpfDigits)) {
-          final nomeCadastrado = (u['nome'] ?? '').toString().trim();
-          final info = nomeCadastrado.isNotEmpty ? ' ($nomeCadastrado)' : '';
-          throw Exception('Já existe um funcionário cadastrado com este CPF$info.');
-        }
-      }
+      await _client.rpc('criar_convite', params: {'p_email': cleanEmail, 'p_cargo': cargo});
     } catch (e) {
-      if (e.toString().contains('Já existe') || e.toString().contains('já está cadastrado')) {
-        rethrow;
-      }
+      throw Exception(formatarErro(e));
     }
 
-    // 2) Criação da conta no Supabase Auth usando cliente temporário com fluxo implícito
-    final tempClient = SupabaseClient(
-      supabaseUrl,
-      supabaseAnonKey,
-      authOptions: const AuthClientOptions(
-        authFlowType: AuthFlowType.implicit,
-        autoRefreshToken: false,
-      ),
-    );
-
+    // 3) Criação da conta direto na API de Auth (sem cliente GoTrue).
+    //    Um segundo SupabaseClient na web compartilha o BroadcastChannel
+    //    "sb-<projeto>-auth-token" com o cliente principal: o login do novo
+    //    funcionário era repassado para a aba e o admin perdia a sessão.
     try {
-      final response = await tempClient.auth.signUp(
+      final user = await criarContaAuth(
         email: cleanEmail,
         password: password,
-        data: {
+        dados: {
           'nome': nome,
           'cpf': cleanCpf,
           'telefone': telefone,
-          'cargo': cargo,
           if (dataNascimento != null)
             'data_nascimento': dataNascimento.toIso8601String().split('T').first,
           if (numeroCnh != null && numeroCnh.isNotEmpty)
@@ -153,57 +159,98 @@ class SupabaseService {
         },
       );
 
-      final user = response.user;
+      // O perfil (nome, CPF, CNH, cargo e empresa) é criado pela trigger
+      // handle_new_user a partir do convite e dos dados enviados acima.
+      invalidarCachePerfil(user.id);
+      return user;
+    } catch (e) {
+      throw Exception(formatarErro(e));
+    }
+  }
+
+  /// Cria a conta via `POST /auth/v1/signup` sem tocar na sessão atual.
+  @visibleForTesting
+  static Future<User> criarContaAuth({
+    required String email,
+    required String password,
+    required Map<String, dynamic> dados,
+    http.Client? httpClient,
+  }) async {
+    final client = httpClient ?? http.Client();
+    try {
+      final resp = await client.post(
+        Uri.parse('$supabaseUrl/auth/v1/signup'),
+        headers: {
+          'apikey': supabaseAnonKey,
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({'email': email, 'password': password, 'data': dados}),
+      );
+      Map<String, dynamic> corpo = const {};
+      try {
+        final decodificado = jsonDecode(resp.body);
+        if (decodificado is Map<String, dynamic>) corpo = decodificado;
+      } catch (_) {}
+
+      if (resp.statusCode >= 400) {
+        final msg = (corpo['msg'] ?? corpo['message'] ?? corpo['error_description'] ?? corpo['error'] ?? resp.body).toString();
+        throw AuthException(msg, statusCode: resp.statusCode.toString(), code: corpo['error_code']?.toString());
+      }
+
+      // Com confirmação de e-mail ligada a API devolve o usuário; desligada,
+      // devolve a sessão com o usuário dentro (que é descartada aqui).
+      final userJson = corpo['user'] is Map<String, dynamic> ? corpo['user'] as Map<String, dynamic> : corpo;
+      final user = User.fromJson(userJson);
       if (user == null) {
         throw Exception('Falha ao registrar usuário no sistema.');
       }
-
-      // 3) Garantir persistência na tabela public."Usuarios"
-      // A trigger handle_new_user() insere os dados via security definer.
-      // Caso a trigger tenha atraso ou não tenha sido acionada, realizamos a verificação
-      // e inserção direta para garantir que o funcionário exista na tabela Usuarios.
-      await Future.delayed(const Duration(milliseconds: 300));
-      try {
-        final profile = await _client.from('Usuarios').select('id').eq('id', user.id).maybeSingle();
-        if (profile == null) {
-          final profileData = <String, dynamic>{
-            'id': user.id,
-            'nome': nome,
-            'email': cleanEmail,
-            'cpf': cleanCpf,
-            'telefone': telefone,
-            'cargo': cargo,
-          };
-          if (dataNascimento != null) {
-            profileData['data_nascimento'] = dataNascimento.toIso8601String().split('T').first;
-          }
-          if (numeroCnh != null && numeroCnh.isNotEmpty) {
-            profileData['numero_cnh'] = numeroCnh;
-          }
-          if (validadeCnh != null) {
-            profileData['validade_cnh'] = validadeCnh.toIso8601String().split('T').first;
-          }
-
-          // Tenta salvar via admin ou via tempClient
-          try {
-            await _client.from('Usuarios').upsert(profileData, onConflict: 'id');
-          } catch (_) {
-            if (response.session != null) {
-              await tempClient.from('Usuarios').upsert(profileData, onConflict: 'id');
-            }
-          }
-        }
-      } catch (e) {
-        // ignore: avoid_print
-        print('Aviso ao sincronizar perfil de funcionário: $e');
-      }
-
-      return response;
-    } catch (e) {
-      throw Exception(formatarErro(e));
+      return user;
     } finally {
-      tempClient.dispose();
+      if (httpClient == null) client.close();
     }
+  }
+
+  /// Garante que e-mail, CPF e telefone não estejam em uso por outro usuário.
+  /// Lança [Exception] com mensagem amigável quando algum já existir.
+  ///
+  /// Usa a função `verificar_dados_em_uso` (supabase/unicidade_usuarios.sql),
+  /// que funciona inclusive no cadastro público, quando o usuário ainda não
+  /// tem permissão de ler a tabela Usuarios. Os índices únicos do banco são a
+  /// garantia final; esta checagem serve para dar uma mensagem clara antes.
+  Future<void> verificarDadosDisponiveis({
+    String? email,
+    String? cpf,
+    String? telefone,
+    String? ignorarId,
+  }) async {
+    dynamic res;
+    try {
+      res = await _client.rpc('verificar_dados_em_uso', params: {
+        'p_email': email?.trim(),
+        'p_cpf': cpf?.trim(),
+        'p_telefone': telefone?.trim(),
+        'p_ignorar_id': ignorarId,
+      }).timeout(const Duration(seconds: 10));
+    } catch (e) {
+      // Banco ainda sem a função (script não aplicado) ou falha de rede:
+      // segue adiante; os índices únicos continuam barrando repetições.
+      debugPrint('Aviso: verificação de duplicidade indisponível: $e');
+      return;
+    }
+    final linha = (res is List && res.isNotEmpty) ? res.first : res;
+    if (linha is! Map) return;
+
+    final repetidos = <String>[
+      if (linha['email_em_uso'] == true) 'e-mail',
+      if (linha['cpf_em_uso'] == true) 'CPF',
+      if (linha['telefone_em_uso'] == true) 'telefone',
+    ];
+    if (repetidos.isEmpty) return;
+    if (repetidos.length == 1) {
+      throw Exception('Este ${repetidos.first} já está cadastrado no sistema.');
+    }
+    final lista = '${repetidos.sublist(0, repetidos.length - 1).join(', ')} e ${repetidos.last}';
+    throw Exception('Já existem cadastros com este $lista.');
   }
 
   /// Formata e traduz qualquer exceção ou erro técnico (Auth, Postgrest, rede, etc.)
@@ -227,13 +274,16 @@ class SupabaseService {
         return 'Preencha todos os campos obrigatórios (nome, CPF, telefone).';
       }
       if (msg.contains('database error saving new user')) {
-        return 'Não foi possível salvar o funcionário no banco de dados. O CPF ou e-mail informado já está em uso por outro cadastro. Verifique os dados.';
+        return 'Não foi possível salvar o funcionário no banco de dados. O CPF, e-mail ou telefone informado já está em uso por outro cadastro. Verifique os dados.';
       }
       if (msg.contains('database error querying schema')) {
         return 'Erro no serviço de autenticação do Supabase (colunas de token nulas em auth.users). Execute a correção no SQL Editor.';
       }
       if (msg.contains('database error')) {
         return 'Erro de comunicação com o banco de dados. Verifique os dados e tente novamente.';
+      }
+      if (msg.contains('anonymous sign-ins are disabled')) {
+        return 'Preencha o e-mail e a senha.';
       }
       if (msg.contains('invalid login credentials') ||
           msg.contains('invalid credentials') ||
@@ -283,6 +333,9 @@ class SupabaseService {
         if (msg.contains('email') || details.contains('email')) {
           return 'Este e-mail já está registrado no sistema.';
         }
+        if (msg.contains('telefone') || details.contains('telefone')) {
+          return 'Este telefone já está cadastrado no sistema.';
+        }
         if (msg.contains('placa') || details.contains('placa')) {
           return 'Já existe um veículo cadastrado com esta placa.';
         }
@@ -303,6 +356,19 @@ class SupabaseService {
           return 'O nome do dispositivo é obrigatório.';
         }
         return 'Preencha todos os campos obrigatórios antes de prosseguir.';
+      }
+      // Regras de coerência (CHECK) do banco
+      if (error.code == '23514' || msg.contains('violates check constraint')) {
+        if (msg.contains('chk_temperatura_limites')) {
+          return 'A temperatura mínima precisa ser menor que a temperatura máxima.';
+        }
+        if (msg.contains('chk_umidade_limites')) {
+          return 'A umidade precisa estar entre 0% e 100%, com a máxima maior que a mínima.';
+        }
+        if (msg.contains('chk_bateria_minima')) {
+          return 'A bateria mínima precisa estar entre 0% e 100%.';
+        }
+        return 'Algum valor informado está fora do permitido. Confira os limites e tente novamente.';
       }
       if (error.code == '42501' || msg.contains('permission denied') || msg.contains('row-level security')) {
         return 'Você não tem permissão para realizar esta operação.';
@@ -361,14 +427,45 @@ class SupabaseService {
   static UsuarioModel? _cachedPerfil;
   static UsuarioModel? get currentCachedPerfil => _cachedPerfil;
 
+  /// Cache em memória dos perfis lidos do banco (TTL curto) e requisições em
+  /// andamento, para não repetir a mesma consulta em telas que carregam juntas.
+  static const Duration _perfilTtl = Duration(seconds: 60);
+  static final Map<String, ({UsuarioModel perfil, DateTime at})> _perfilCache = {};
+  static final Map<String, Future<UsuarioModel?>> _perfilEmAndamento = {};
+
+  /// Descarta perfis em cache (um específico ou todos). Chamado em toda escrita
+  /// que possa alterar a tabela Usuarios.
+  static void invalidarCachePerfil([String? userId]) {
+    if (userId == null) {
+      _perfilCache.clear();
+    } else {
+      _perfilCache.remove(userId);
+    }
+  }
+
   Future<void> signOut() async {
     _cachedPerfil = null;
+    invalidarCachePerfil();
     await _client.auth.signOut();
   }
 
   User? get currentUser => _client.auth.currentUser;
 
-  Future<UsuarioModel?> getUsuarioPerfil(String userId) async {
+  Future<UsuarioModel?> getUsuarioPerfil(String userId) {
+    final cached = _perfilCache[userId];
+    if (cached != null && DateTime.now().difference(cached.at) < _perfilTtl) {
+      return Future.value(cached.perfil);
+    }
+    // Atenção: o callback de whenComplete precisa ter corpo em bloco. Com
+    // `() => _perfilEmAndamento.remove(userId)` ele devolveria o próprio Future
+    // removido do mapa, e o whenComplete ficaria esperando a si mesmo para
+    // sempre (deadlock) — era a causa do login/telas carregando infinitamente.
+    return _perfilEmAndamento[userId] ??= _buscarUsuarioPerfil(userId).whenComplete(() {
+      _perfilEmAndamento.remove(userId);
+    });
+  }
+
+  Future<UsuarioModel?> _buscarUsuarioPerfil(String userId) async {
     try {
       var data = await _client.from('Usuarios').select().eq('id', userId).maybeSingle();
       if (data == null && userId == currentUser?.id && currentUser?.email != null) {
@@ -409,6 +506,7 @@ class SupabaseService {
         return null;
       }
       final perfil = UsuarioModel.fromJson(data);
+      _perfilCache[userId] = (perfil: perfil, at: DateTime.now());
       if (userId == currentUser?.id) {
         _cachedPerfil = perfil;
       }
@@ -460,7 +558,19 @@ class SupabaseService {
   }
 
   Future<void> updateUsuario(String userId, Map<String, dynamic> data) async {
-    await _client.from('Usuarios').update(data).eq('id', userId);
+    if (data.containsKey('email') || data.containsKey('cpf') || data.containsKey('telefone')) {
+      await verificarDadosDisponiveis(
+        email: data['email']?.toString(),
+        cpf: data['cpf']?.toString(),
+        telefone: data['telefone']?.toString(),
+        ignorarId: userId,
+      );
+    }
+    try {
+      await _client.from('Usuarios').update(data).eq('id', userId);
+    } finally {
+      invalidarCachePerfil(userId);
+    }
   }
 
   Future<String?> uploadProfilePicture(String userId, Uint8List fileBytes, String fileName) async {
@@ -475,6 +585,16 @@ class SupabaseService {
   Future<List<FrotaModel>> getFrotas() async {
     final data = await _client.from('Frotas').select();
     return (data as List).map((e) => FrotaModel.fromJson(e)).toList();
+  }
+
+  /// Checa se existe ao menos uma frota cadastrada (LIMIT 1, ultra-rápido).
+  Future<bool> hasFrotas() async {
+    try {
+      final data = await _client.from('Frotas').select('id').limit(1);
+      return (data as List).isNotEmpty;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<List<FrotaModel>> getFrotasByGerente(String gerenteId) async {
@@ -537,22 +657,50 @@ class SupabaseService {
     return (data as List).map((e) => DispositivoModel.fromJson(e)).toList();
   }
 
+  /// Checa se existe ao menos um dispositivo cadastrado (LIMIT 1, ultra-rápido).
+  Future<bool> hasDispositivos() async {
+    try {
+      final data = await _client.from('Dispositivos').select('id').limit(1);
+      return (data as List).isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<DispositivoModel?> getDispositivoById(String id) async {
     final data = await _client.from('Dispositivos').select().eq('id', id).maybeSingle();
     return data != null ? DispositivoModel.fromJson(data) : null;
   }
 
+  /// Exclui o veículo (admin da empresa ou gerente da frota). Sem histórico ele
+  /// é apagado; com medições/alertas ele é desativado — o histórico do banco é
+  /// imutável — e some do app (supabase/correcoes_auditoria.sql).
   Future<void> deleteDispositivo(String id) async {
-    await _client.from('Dispositivos').delete().eq('id', id);
+    try {
+      await _client.rpc('excluir_dispositivo', params: {'p_dispositivo': id});
+    } catch (e) {
+      throw Exception(formatarErro(e));
+    }
   }
 
+  /// Gera um novo token para o ESP32 do veículo (mostrado uma única vez; o
+  /// banco guarda apenas o hash). Admin da empresa ou gerente da frota.
+  Future<String> gerarTokenDispositivo(String idDispositivo) async {
+    final token = await _client.rpc('gerar_token_dispositivo', params: {'p_id_dispositivo': idDispositivo});
+    return token.toString();
+  }
+
+  /// Exclui o funcionário de verdade (login + perfil), desvinculando frota e
+  /// veículo. O banco confere a permissão (admin da empresa ou gerente do
+  /// operador) na função excluir_funcionario.
   Future<void> deleteUsuario(String id) async {
-    // Desvincular dispositivos associados ao operador
-    await _client.from('Dispositivos').update({'id_operador': null}).eq('id_operador', id);
-    // Desvincular frotas associadas ao gerente
-    await _client.from('Frotas').update({'id_gerente': null}).eq('id_gerente', id);
-    // Deletar da tabela Usuarios
-    await _client.from('Usuarios').delete().eq('id', id);
+    try {
+      await _client.rpc('excluir_funcionario', params: {'p_usuario': id});
+    } catch (e) {
+      throw Exception(formatarErro(e));
+    } finally {
+      invalidarCachePerfil(id);
+    }
   }
 
   Future<List<DispositivoModel>> getDispositivosByFrota(String frotaId) async {
@@ -757,20 +905,6 @@ class SupabaseService {
     }
   }
 
-  // --- Medicoes (Streams) ---
-  Stream<List<MedicaoModel>> streamMedicoes() {
-    return _client.from('medicoes').stream(primaryKey: ['id']).map(
-      (data) => data.map((e) => MedicaoModel.fromJson(e)).toList(),
-    );
-  }
-
-  // --- Ocorrencias (Streams) ---
-  Stream<List<OcorrenciaModel>> streamOcorrencias() {
-    return _client.from('ocorrencias').stream(primaryKey: ['id']).map(
-      (data) => data.map((e) => OcorrenciaModel.fromJson(e)).toList(),
-    );
-  }
-
   Future<List<OcorrenciaModel>> getOcorrencias() async {
     final data = await _client.from('ocorrencias').select().order('criado_em', ascending: false);
     return (data as List).map((e) => OcorrenciaModel.fromJson(e)).toList();
@@ -784,8 +918,26 @@ class SupabaseService {
         .inFilter('id_dispositivo', dispositivoIds)
         .gte('registrado_em', inicio.toUtc().toIso8601String())
         .lte('registrado_em', fim.toUtc().toIso8601String())
-        .order('registrado_em', ascending: true);
-    return (data as List).map((e) => MedicaoModel.fromJson(e)).toList();
+        // Mais recentes primeiro: a API devolve no máximo 1000 linhas, e com a
+        // ordem crescente vinham as mais ANTIGAS do período. Invertidas abaixo
+        // para manter a ordem cronológica que as telas esperam.
+        .order('registrado_em', ascending: false)
+        .limit(1000);
+    return (data as List).map((e) => MedicaoModel.fromJson(e)).toList().reversed.toList();
+  }
+
+  /// Últimas [limite] medições do veículo, da mais antiga para a mais recente
+  /// (consulta leve para os painéis que se atualizam sozinhos).
+  Future<List<MedicaoModel>> getUltimasMedicoes(String dispositivoId, {int limite = 20}) async {
+    final cleanId = dispositivoId.trim();
+    if (cleanId.isEmpty) return [];
+    final data = await _client
+        .from('medicoes')
+        .select()
+        .eq('id_dispositivo', cleanId)
+        .order('registrado_em', ascending: false)
+        .limit(limite);
+    return (data as List).map((e) => MedicaoModel.fromJson(e)).toList().reversed.toList();
   }
 
   Future<MedicaoModel?> getLatestMedicao(String dispositivoId) async {
@@ -815,8 +967,11 @@ class SupabaseService {
         .inFilter('id_dispositivo', dispositivoIds)
         .gte('criado_em', inicio.toUtc().toIso8601String())
         .lte('criado_em', fim.toUtc().toIso8601String())
-        .order('criado_em', ascending: true);
-    return (data as List).map((e) => OcorrenciaModel.fromJson(e)).toList();
+        // Mais recentes primeiro (limite de 1000 linhas da API), depois em
+        // ordem cronológica — ver getMedicoesFiltro.
+        .order('criado_em', ascending: false)
+        .limit(1000);
+    return (data as List).map((e) => OcorrenciaModel.fromJson(e)).toList().reversed.toList();
   }
 
   // --- Fins de Viagem / Paradas ---
@@ -835,6 +990,7 @@ class SupabaseService {
   Future<bool> salvarFimViagem({
     required String operatorId,
     String? deviceId,
+    String? viagemId,
     required String motivo,
     required String rua,
     required String bairro,
@@ -847,6 +1003,7 @@ class SupabaseService {
       final payload = {
         if (cleanOpId.isNotEmpty) 'id_operador': cleanOpId,
         if (deviceId != null && deviceId.trim().isNotEmpty) 'id_dispositivo': deviceId.trim(),
+        if (viagemId != null && viagemId.trim().isNotEmpty) 'id_viagem': viagemId.trim(),
         'motivo': motivo.trim(),
         'rua': rua.trim(),
         'bairro': bairro.trim(),

@@ -10,8 +10,10 @@ import '../../widgets/custom_end_drawer.dart';
 import '../../widgets/watermark_background.dart';
 import '../../services/supabase_service.dart';
 import '../../models/models.dart';
+import '../../utils/alerta_formatacao.dart';
 import '../../services/admin_context_service.dart';
 import '../../services/trip_service.dart';
+import '../../services/viagem_repositorio.dart';
 import '../../widgets/responsive_layout.dart';
 
 class ViagemData {
@@ -22,6 +24,7 @@ class ViagemData {
   final bool ativa;
   final int duracaoMinutos;
   final int qtdeAlertas;
+  final String? destino;
 
   ViagemData({
     required this.dispositivo,
@@ -31,6 +34,7 @@ class ViagemData {
     required this.ativa,
     required this.duracaoMinutos,
     required this.qtdeAlertas,
+    this.destino,
   });
 }
 
@@ -74,6 +78,8 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
   int _tempoRotaAtual = 0;
   int _tempoMedioViagem = 0;
   double _conformidade = 0;
+  /// Há leituras de temperatura no período? Sem elas a conformidade é "--".
+  bool _temConformidade = false;
   int _alertasRecebidos = 0;
 
   @override
@@ -190,9 +196,9 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
     if (_perfil == null) return;
     setState(() { _isLoading = true; });
     try {
-      DateTime agora = DateTime.now();
+      final DateTime agora = DateTime.now();
       DateTime inicio;
-      DateTime fim = agora;
+      final DateTime fim = agora;
 
       if (_periodoSelecionado == 'Dia') {
         inicio = DateTime(agora.year, agora.month, agora.day);
@@ -211,12 +217,17 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
         targetDevices = targetDevices.where((d) => d.id == _selectedDispositivoId).toList();
       }
 
-      List<String> deviceIds = targetDevices.map((d) => d.id).toList();
+      final List<String> deviceIds = targetDevices.map((d) => d.id).toList();
 
-      _medicoes = await _supabase.getMedicoesFiltro(deviceIds, inicio, fim);
-      _ocorrencias = await _supabase.getOcorrenciasFiltro(deviceIds, inicio, fim);
+      final results = await Future.wait([
+        _supabase.getMedicoesFiltro(deviceIds, inicio, fim),
+        _supabase.getOcorrenciasFiltro(deviceIds, inicio, fim),
+        TripService().tripsInPeriod(deviceIds, inicio, fim),
+      ]);
+      _medicoes = results[0] as List<MedicaoModel>;
+      _ocorrencias = results[1] as List<OcorrenciaModel>;
 
-      await _calculateMetrics(targetDevices);
+      await _calculateMetrics(targetDevices, results[2] as List<ViagemRegistro>);
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Erro ao buscar relatórios: $e')));
     } finally {
@@ -224,7 +235,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
     }
   }
 
-  Future<void> _calculateMetrics(List<DispositivoModel> devices) async {
+  Future<void> _calculateMetrics(List<DispositivoModel> devices, [List<ViagemRegistro> viagens = const []]) async {
     _viagens.clear();
     _tempoRotaAtual = 0;
     _tempoMedioViagem = 0;
@@ -237,38 +248,51 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
     const num minTempDefault = 2.0;
     const num maxTempDefault = 8.0;
 
-    for (var d in devices) {
-      var meds = _medicoes.where((m) => m.idDispositivo == d.id).toList();
-      if (meds.isNotEmpty) {
-        meds.sort((a, b) => a.registradoEm!.compareTo(b.registradoEm!));
-        
-        DateTime inicio = meds.first.registradoEm!;
-        DateTime fim = meds.last.registradoEm!;
-        
-        // Verifica se o dispositivo está com uma viagem realmente ativa no TripService
-        bool ativa = await TripService().isDeviceInTrip(d.id, operatorId: d.idOperador);
-        int duracao = fim.difference(inicio).inMinutes;
+    // Indexa medicoes e ocorrencias por dispositivo para lookup O(1)
+    final Map<String, List<MedicaoModel>> medsByDev = {};
+    for (final m in _medicoes) {
+      if (m.idDispositivo != null) {
+        medsByDev.putIfAbsent(m.idDispositivo!, () => []).add(m);
+      }
+    }
+    final Map<String, FrotaModel> frotasById = {for (var f in _frotas) f.id: f};
 
-        if (ativa && duracao > _tempoRotaAtual) {
-          _tempoRotaAtual = duracao;
-        }
+    // Viagens reais (tabela `viagens`) que estiveram ativas no período.
+    final Map<String, DispositivoModel> devsById = {for (final d in devices) d.id: d};
+    final DateTime agoraCalc = DateTime.now();
+    for (final v in viagens) {
+      final d = devsById[v.idDispositivo];
+      if (d == null) continue;
+      final int duracao = v.duracaoAte(agoraCalc);
+      if (v.emAndamento && duracao > _tempoRotaAtual) _tempoRotaAtual = duracao;
+      final FrotaModel? f = d.idFrota != null ? frotasById[d.idFrota!] : null;
+      final DateTime fimJanela = v.finalizadoEm ?? agoraCalc;
+      final int qtdeAl = _ocorrencias.where((o) {
+        final c = o.criadoEm;
+        return o.idDispositivo == d.id &&
+            !AlertaFormatacao.informativo(o.tipo) &&
+            c != null &&
+            !c.isBefore(v.iniciadoEm) &&
+            !c.isAfter(fimJanela);
+      }).length;
+      _viagens.add(ViagemData(
+        dispositivo: d,
+        frota: f,
+        inicio: v.iniciadoEm,
+        fim: v.finalizadoEm,
+        ativa: v.emAndamento,
+        duracaoMinutos: duracao,
+        qtdeAlertas: qtdeAl,
+        destino: v.destino,
+      ));
+    }
 
-        int qtdeAl = _ocorrencias.where((o) => o.idDispositivo == d.id).length;
-        
-        FrotaModel? f = _frotas.where((f) => f.id == d.idFrota).firstOrNull;
-        
-        _viagens.add(ViagemData(
-          dispositivo: d,
-          frota: f,
-          inicio: inicio,
-          fim: ativa ? null : fim,
-          ativa: ativa,
-          duracaoMinutos: duracao,
-          qtdeAlertas: qtdeAl,
-        ));
-
-        num tMin = d.temperaturaMinima ?? minTempDefault;
-        num tMax = d.temperaturaMaxima ?? maxTempDefault;
+    for (var i = 0; i < devices.length; i++) {
+      final d = devices[i];
+      final meds = medsByDev[d.id];
+      if (meds != null && meds.isNotEmpty) {
+        final num tMin = d.temperaturaMinima ?? minTempDefault;
+        final num tMax = d.temperaturaMaxima ?? maxTempDefault;
 
         for (var m in meds) {
           if (m.temperatura != null) {
@@ -283,16 +307,21 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
 
     _totalViagens = _viagens.length;
     _conformidade = totalValidas > 0 ? (dentroLimite / totalValidas) * 100 : 100.0;
+    _temConformidade = totalValidas > 0;
     
+    // Conformidade depende só das leituras; tempo médio, das viagens.
     if (_viagens.isEmpty) {
-      _conformidade = 0.0;
       _tempoMedioViagem = 0;
     } else {
+      // Média das viagens já encerradas (as em andamento ainda não têm duração
+      // final); sem nenhuma encerrada, usa todas.
+      final encerradas = _viagens.where((v) => !v.ativa).toList();
+      final base = encerradas.isNotEmpty ? encerradas : _viagens;
       int totalDuracao = 0;
-      for (var v in _viagens) {
+      for (var v in base) {
         totalDuracao += v.duracaoMinutos;
       }
-      _tempoMedioViagem = totalDuracao ~/ _viagens.length;
+      _tempoMedioViagem = totalDuracao ~/ base.length;
     }
   }
 
@@ -344,20 +373,20 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
               child: pw.Row(
                 mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                 children: [
-                  pw.Text('NutriGuard - Relatório', style: pw.TextStyle(fontSize: 24, fontWeight: pw.FontWeight.bold, color: PdfColors.red800)),
+                  pw.Text('NutriGuard - Relatório', style: const pw.TextStyle(fontSize: 24, fontWeight: pw.FontWeight.bold, color: PdfColors.red800)),
                   pw.Text(DateFormat('dd/MM/yyyy HH:mm').format(DateTime.now()), style: const pw.TextStyle(fontSize: 12)),
                 ]
               )
             ),
             pw.SizedBox(height: 16),
-            pw.Text('Filtros Aplicados:', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
+            pw.Text('Filtros Aplicados:', style: const pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
             pw.Text('Período: $_periodoSelecionado', style: const pw.TextStyle(fontSize: 11)),
             if (_selectedFrotaId != null && _selectedFrotaId!.isNotEmpty)
                pw.Text('Frota ID: $_selectedFrotaId', style: const pw.TextStyle(fontSize: 11)),
             if (_selectedDispositivoId != null && _selectedDispositivoId!.isNotEmpty)
                pw.Text('Dispositivo ID: $_selectedDispositivoId', style: const pw.TextStyle(fontSize: 11)),
             pw.SizedBox(height: 16),
-            pw.Text('Resumo dos Indicadores:', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
+            pw.Text('Resumo dos Indicadores:', style: const pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
             pw.Bullet(text: 'Viagens no período: $_totalViagens'),
             pw.Bullet(
               text: widget.isVehicleContext
@@ -366,29 +395,29 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                       : 'Tempo médio de viagem: ${_tempoMedioViagem ~/ 60}h ${_tempoMedioViagem % 60}m')
                   : 'Tempo médio de viagem: ${_tempoMedioViagem ~/ 60}h ${_tempoMedioViagem % 60}m',
             ),
-            pw.Bullet(text: 'Conformidade: ${_conformidade.toStringAsFixed(1)}%'),
+            pw.Bullet(text: 'Conformidade: ${_temConformidade ? '${_conformidade.toStringAsFixed(1).replaceAll('.', ',')}%' : 'sem leituras no período'}'),
             pw.Bullet(text: 'Alertas Recebidos: $_alertasRecebidos'),
             pw.SizedBox(height: 16),
             pw.Text(
               _selectedDispositivoId == null ? 'Telemetria Consolidada da Frota:' : 'Telemetria e Condições Ambientais:',
-              style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold),
+              style: const pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold),
             ),
             if (_selectedDispositivoId == null) ...[
               pw.Bullet(text: 'Temperatura Média da Frota: ${avgTemp != null ? "${avgTemp.toStringAsFixed(1)}°C" : "N/D"} | Mín: ${minTemp?.toStringAsFixed(1) ?? "N/D"}°C | Máx: ${maxTemp?.toStringAsFixed(1) ?? "N/D"}°C'),
               pw.Bullet(text: 'Umidade Média da Frota: ${avgUmid != null ? "${avgUmid.toStringAsFixed(0)}%" : "N/D"}'),
-              pw.Bullet(text: 'Pico Máximo de Vibração na Frota: ${maxVib != null ? "${maxVib.toStringAsFixed(2)}G" : "N/D"}'),
+              pw.Bullet(text: 'Pico Máximo de Vibração na Frota: ${maxVib != null ? "${maxVib.toStringAsFixed(2)} m/s²" : "N/D"}'),
               pw.Bullet(text: 'Menor Bateria da Frota: ${latestMed?.bateria != null ? "${latestMed!.bateria!.toStringAsFixed(0)}%" : "N/D"} | Porta: ${latestMed?.portaAberta == true ? "Aberta" : "Fechada"}'),
             ] else ...[
               pw.Bullet(text: 'Temperatura: ${latestMed?.temperatura != null ? "${latestMed!.temperatura!.toStringAsFixed(1)}°C (última)" : "N/D"} | Média: ${avgTemp?.toStringAsFixed(1) ?? "N/D"}°C | Mín: ${minTemp?.toStringAsFixed(1) ?? "N/D"}°C | Máx: ${maxTemp?.toStringAsFixed(1) ?? "N/D"}°C'),
               pw.Bullet(text: 'Umidade: ${latestMed?.umidade != null ? "${latestMed!.umidade!.toStringAsFixed(0)}% (última)" : "N/D"} | Média: ${avgUmid?.toStringAsFixed(0) ?? "N/D"}%'),
-              pw.Bullet(text: 'Vibração: ${latestMed?.vibracao != null ? "${latestMed!.vibracao!.toStringAsFixed(2)}G (última)" : "N/D"} | Pico máx: ${maxVib?.toStringAsFixed(2) ?? "N/D"}G'),
+              pw.Bullet(text: 'Vibração: ${latestMed?.vibracao != null ? "${latestMed!.vibracao!.toStringAsFixed(2)} m/s² (última)" : "N/D"} | Pico máx: ${maxVib != null ? "${maxVib.toStringAsFixed(2)} m/s²" : "N/D"}'),
               pw.Bullet(text: 'Bateria e Compartimento: ${latestMed?.bateria != null ? "${latestMed!.bateria!.toStringAsFixed(0)}%" : "N/D"} | Porta: ${latestMed?.portaAberta == true ? "Aberta" : "Fechada"}'),
             ],
             pw.SizedBox(height: 16),
-            pw.Text('Alertas e Ocorrências Recentes (${_ocorrencias.length}):', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
+            pw.Text('Alertas e Ocorrências Recentes (${_ocorrencias.length}):', style: const pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
             pw.SizedBox(height: 8),
             if (sortedOcorrencias.isEmpty)
-              pw.Text('Nenhum alerta registrado neste período.', style: pw.TextStyle(fontStyle: pw.FontStyle.italic, color: PdfColors.grey, fontSize: 11))
+              pw.Text('Nenhum alerta registrado neste período.', style: const pw.TextStyle(fontStyle: pw.FontStyle.italic, color: PdfColors.grey, fontSize: 11))
             else
               pw.TableHelper.fromTextArray(
                 context: context,
@@ -398,18 +427,18 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                   return [
                     o.criadoEm != null ? DateFormat('dd/MM/yy HH:mm').format(o.criadoEm!) : '-',
                     dev?.placaVeiculo ?? dev?.nomeDispositivo ?? o.idDispositivo ?? 'N/D',
-                    o.tipo ?? 'Alerta',
-                    o.valorRegistrado?.toString() ?? '-',
-                    o.limiteConfigurado?.toString() ?? '-',
+                    AlertaFormatacao.titulo(o.tipo),
+                    o.valorRegistrado != null ? '${AlertaFormatacao.numero(o.valorRegistrado!)}${AlertaFormatacao.unidade(o.tipo)}' : '-',
+                    o.limiteConfigurado != null ? '${AlertaFormatacao.numero(o.limiteConfigurado!)}${AlertaFormatacao.unidade(o.tipo)}' : '-',
                     o.status ?? 'Pendente',
                   ];
                 }).toList(),
               ),
             pw.SizedBox(height: 16),
-            pw.Text('Lista de Viagens (${_viagens.length}):', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
+            pw.Text('Lista de Viagens (${_viagens.length}):', style: const pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
             pw.SizedBox(height: 8),
             if (_viagens.isEmpty)
-              pw.Text('Nenhuma viagem realizada neste período.', style: pw.TextStyle(fontStyle: pw.FontStyle.italic, color: PdfColors.grey, fontSize: 11))
+              pw.Text('Nenhuma viagem realizada neste período.', style: const pw.TextStyle(fontStyle: pw.FontStyle.italic, color: PdfColors.grey, fontSize: 11))
             else
               pw.TableHelper.fromTextArray(
                 context: context,
@@ -998,7 +1027,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
       padding: const EdgeInsets.all(4),
       child: Row(
         children: ['Dia', 'Semana', 'Mês'].map((period) {
-          bool isSelected = _periodoSelecionado == period;
+          final bool isSelected = _periodoSelecionado == period;
           return Expanded(
             child: GestureDetector(
               onTap: () {
@@ -1044,12 +1073,12 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
     final String tempoTitle = showRotaAtual ? 'Tempo na rota atual' : 'Tempo médio de viagem';
 
     String conformidadeStr;
-    if (_conformidade == 0.0) {
-      conformidadeStr = '0.0%';
+    if (!_temConformidade) {
+      conformidadeStr = '--';
     } else if (_conformidade == _conformidade.roundToDouble()) {
       conformidadeStr = '${_conformidade.toInt()}%';
     } else {
-      conformidadeStr = '${_conformidade.toStringAsFixed(0)}%';
+      conformidadeStr = '${_conformidade.toStringAsFixed(1).replaceAll('.', ',')}%';
     }
 
     return LayoutBuilder(
@@ -1132,7 +1161,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                     fontSize: 10,
                     fontWeight: FontWeight.w500,
                   ),
-                  maxLines: 1,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
                 const SizedBox(height: 2),
@@ -1228,23 +1257,23 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
     // Parâmetros dos cards adaptados para Frota vs Veículo Específico
     final String tempTitle = isFleet ? 'Temperatura Média' : 'Temperatura';
     final String tempStr = isFleet
-        ? (avgTemp != null ? '${avgTemp.toStringAsFixed(1)}°C' : (latestMed?.temperatura != null ? '${latestMed!.temperatura!.toStringAsFixed(1)}°C' : '--'))
-        : (latestMed?.temperatura != null ? '${latestMed!.temperatura!.toStringAsFixed(1)}°C' : '--');
+        ? (avgTemp != null ? '${avgTemp.toStringAsFixed(1).replaceAll('.', ',')}°C' : (latestMed?.temperatura != null ? '${latestMed!.temperatura!.toStringAsFixed(1).replaceAll('.', ',')}°C' : '--'))
+        : (latestMed?.temperatura != null ? '${latestMed!.temperatura!.toStringAsFixed(1).replaceAll('.', ',')}°C' : '--');
     final String tempSub = isFleet
-        ? (minTemp != null && maxTemp != null ? 'Mín ${minTemp.toStringAsFixed(0)}° / Máx ${maxTemp.toStringAsFixed(0)}° (Frota)' : 'Média consolidada')
-        : (avgTemp != null ? 'Méd: ${avgTemp.toStringAsFixed(1)}° (Mín ${minTemp!.toStringAsFixed(0)}° / Máx ${maxTemp!.toStringAsFixed(0)}°)' : 'Sem dados');
+        ? (minTemp != null && maxTemp != null ? 'Mín ${minTemp.toStringAsFixed(0).replaceAll('.', ',')}° / Máx ${maxTemp.toStringAsFixed(0).replaceAll('.', ',')}° (Frota)' : 'Média consolidada')
+        : (avgTemp != null ? 'Méd: ${avgTemp.toStringAsFixed(1).replaceAll('.', ',')}° (Mín ${minTemp!.toStringAsFixed(0).replaceAll('.', ',')}° / Máx ${maxTemp!.toStringAsFixed(0).replaceAll('.', ',')}°)' : 'Sem dados');
 
     final String umidTitle = isFleet ? 'Umidade Média' : 'Umidade';
     final String umidStr = isFleet
-        ? (avgUmid != null ? '${avgUmid.toStringAsFixed(0)}%' : (latestMed?.umidade != null ? '${latestMed!.umidade!.toStringAsFixed(0)}%' : '--'))
-        : (latestMed?.umidade != null ? '${latestMed!.umidade!.toStringAsFixed(0)}%' : '--');
-    final String umidSub = isFleet ? 'Consolidado da frota' : (avgUmid != null ? 'Média no período: ${avgUmid.toStringAsFixed(0)}%' : 'Sem dados');
+        ? (avgUmid != null ? '${avgUmid.toStringAsFixed(0).replaceAll('.', ',')}%' : (latestMed?.umidade != null ? '${latestMed!.umidade!.toStringAsFixed(0).replaceAll('.', ',')}%' : '--'))
+        : (latestMed?.umidade != null ? '${latestMed!.umidade!.toStringAsFixed(0).replaceAll('.', ',')}%' : '--');
+    final String umidSub = isFleet ? 'Consolidado da frota' : (avgUmid != null ? 'Média no período: ${avgUmid.toStringAsFixed(0).replaceAll('.', ',')}%' : 'Sem dados');
 
     final String vibTitle = isFleet ? 'Pico de Vibração' : 'Vibração';
     final String vibStr = isFleet
-        ? (maxVib != null ? '${maxVib.toStringAsFixed(2)}G' : (latestMed?.vibracao != null ? '${latestMed!.vibracao!.toStringAsFixed(2)}G' : '--'))
-        : (latestMed?.vibracao != null ? '${latestMed!.vibracao!.toStringAsFixed(2)}G' : '--');
-    final String vibSub = isFleet ? 'Maior impacto na frota' : (maxVib != null ? 'Pico máx: ${maxVib.toStringAsFixed(2)}G' : 'Estável');
+        ? (maxVib != null ? '${maxVib.toStringAsFixed(2).replaceAll('.', ',')} m/s²' : (latestMed?.vibracao != null ? '${latestMed!.vibracao!.toStringAsFixed(2).replaceAll('.', ',')} m/s²' : '--'))
+        : (latestMed?.vibracao != null ? '${latestMed!.vibracao!.toStringAsFixed(2).replaceAll('.', ',')} m/s²' : '--');
+    final String vibSub = isFleet ? 'Maior impacto na frota' : (maxVib != null ? 'Pico máx: ${maxVib.toStringAsFixed(2).replaceAll('.', ',')} m/s²' : 'Estável');
 
     final String batTitle = isFleet ? 'Menor Bateria' : 'Bateria & Porta';
     final String batStr = isFleet
@@ -1492,18 +1521,40 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
     );
   }
 
+  /// Passo "redondo" para o eixo Y (1, 2, 2.5, 5, 10, 20, 25, 50...).
+  double _passoEixo(double bruto) {
+    if (bruto <= 0) return 1;
+    double base = 1;
+    while (base * 10 <= bruto) {
+      base *= 10;
+    }
+    while (base > bruto) {
+      base /= 10;
+    }
+    for (final m in [1.0, 2.0, 2.5, 5.0, 10.0]) {
+      if (base * m >= bruto) return base * m;
+    }
+    return base * 10;
+  }
+
   Widget _buildChart1() {
     double limit = 8.0;
+    double? limitMin; // limite inferior (temperatura do veículo selecionado)
     String limitLabel = '8°C';
     String paramTitle = 'Temperatura média';
 
+    // Limites do veículo selecionado (quando houver) em vez de valores fixos
+    final DispositivoModel? veiculoSel = _selectedDispositivoId == null
+        ? null
+        : _dispositivos.where((x) => x.id == _selectedDispositivoId).firstOrNull;
+
     if (_selectedTelemetriaParametro == 'Umidade') {
-      limit = 60.0;
-      limitLabel = '60%';
+      limit = veiculoSel?.umidadeMaxima?.toDouble() ?? 80.0;
+      limitLabel = '${limit.toStringAsFixed(0)}%';
       paramTitle = 'Umidade média';
     } else if (_selectedTelemetriaParametro == 'Vibração') {
-      limit = 2.0;
-      limitLabel = '2.0G';
+      limit = veiculoSel?.limiteVibracao?.toDouble() ?? 6.0;
+      limitLabel = '${AlertaFormatacao.numero(limit)} m/s²';
       paramTitle = 'Vibração média';
     } else {
       // Temperatura
@@ -1512,6 +1563,10 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
         if (d?.temperaturaMaxima != null) {
           limit = d!.temperaturaMaxima!.toDouble();
           limitLabel = '${limit.toStringAsFixed(0)}°C';
+        }
+        if (d?.temperaturaMinima != null) {
+          limitMin = d!.temperaturaMinima!.toDouble();
+          limitLabel = '${limitMin.toStringAsFixed(0)} a ${limit.toStringAsFixed(0)}°C';
         }
       }
     }
@@ -1550,7 +1605,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
 
     final sorted = List<MedicaoModel>.from(_medicoes);
     sorted.sort((a, b) => a.registradoEm!.compareTo(b.registradoEm!));
-    DateTime t0 = sorted.first.registradoEm!;
+    final DateTime t0 = sorted.first.registradoEm!;
     DateTime tEnd = sorted.last.registradoEm!;
     if (tEnd.difference(t0).inMinutes < 60) {
       tEnd = t0.add(const Duration(hours: 1));
@@ -1560,21 +1615,21 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
     const int numSlots = 7;
     final double slotWidthMin = totalMin / (numSlots - 1);
 
-    List<String> timeLabels = [];
-    List<FlSpot> spots = [];
-    List<BarChartGroupData> barGroups = [];
+    final List<String> timeLabels = [];
+    final List<FlSpot> spots = [];
+    final List<BarChartGroupData> barGroups = [];
     bool hasAnyAlert = false;
     double maxYFound = limit;
     double minYFound = limit;
 
     for (int i = 0; i < numSlots; i++) {
-      DateTime slotCenter = t0.add(Duration(minutes: (slotWidthMin * i).round()));
-      DateTime windowStart = slotCenter.subtract(Duration(minutes: (slotWidthMin / 2).round()));
-      DateTime windowEnd = slotCenter.add(Duration(minutes: (slotWidthMin / 2).round()));
+      final DateTime slotCenter = t0.add(Duration(minutes: (slotWidthMin * i).round()));
+      final DateTime windowStart = slotCenter.subtract(Duration(minutes: (slotWidthMin / 2).round()));
+      final DateTime windowEnd = slotCenter.add(Duration(minutes: (slotWidthMin / 2).round()));
 
       timeLabels.add(DateFormat('H:mm').format(slotCenter));
 
-      List<double> slotVals = [];
+      final List<double> slotVals = [];
       for (var m in sorted) {
         final reg = m.registradoEm!;
         if (!reg.isBefore(windowStart) && !reg.isAfter(windowEnd)) {
@@ -1597,7 +1652,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
         double? nearestVal;
         int minDiff = 99999999;
         for (var m in sorted) {
-          int diff = (m.registradoEm!.difference(slotCenter).inMinutes).abs();
+          final int diff = (m.registradoEm!.difference(slotCenter).inMinutes).abs();
           if (diff < minDiff) {
             minDiff = diff;
             if (_selectedTelemetriaParametro == 'Umidade') {
@@ -1615,7 +1670,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
       final roundedY = double.parse(avgY.toStringAsFixed(1));
       if (roundedY > maxYFound) maxYFound = roundedY;
       if (roundedY < minYFound) minYFound = roundedY;
-      if (roundedY > limit) hasAnyAlert = true;
+      if (roundedY > limit || (limitMin != null && roundedY < limitMin)) hasAnyAlert = true;
 
       spots.add(FlSpot(i.toDouble(), roundedY));
     }
@@ -1632,22 +1687,27 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
       unitSuffix = '%';
     } else if (_selectedTelemetriaParametro == 'Vibração') {
       minY = 0.0;
-      maxY = (maxYFound > 2.0 ? maxYFound + 0.8 : 3.0).ceilToDouble();
-      yInterval = 1.0;
-      unitSuffix = 'G';
+      final double topo = (maxYFound > limit ? maxYFound : limit) * 1.2;
+      yInterval = _passoEixo(topo / 4);
+      maxY = (topo / yInterval).ceilToDouble() * yInterval;
+      unitSuffix = ' m/s²';
     } else {
-      // Temperatura
-      minY = 0.0;
-      maxY = (maxYFound > limit ? maxYFound + 3.0 : limit + 4.0).ceilToDouble();
-      if (maxY < 12.0) maxY = 12.0;
-      yInterval = (maxY / 3).roundToDouble();
-      if (yInterval < 2) yInterval = 2;
+      // Temperatura: a escala acompanha os dados (inclusive negativos, como
+      // em cargas congeladas) e sempre mostra os limites e o zero.
+      double lo = [minYFound, limitMin ?? limit, 0.0].reduce((a, b) => a < b ? a : b);
+      double hi = [maxYFound, limit, 0.0].reduce((a, b) => a > b ? a : b);
+      final double folga = ((hi - lo) * 0.15).clamp(2.0, double.infinity);
+      lo = lo < 0 ? lo - folga : 0.0;
+      hi = hi + folga;
+      yInterval = _passoEixo((hi - lo) / 4);
+      minY = (lo / yInterval).floorToDouble() * yInterval;
+      maxY = (hi / yInterval).ceilToDouble() * yInterval;
       unitSuffix = '°';
     }
 
     for (int i = 0; i < spots.length; i++) {
       final y = spots[i].y;
-      final bool isOverLimit = y > limit;
+      final bool isOverLimit = y > limit || (limitMin != null && y < limitMin);
       barGroups.add(
         BarChartGroupData(
           x: i,
@@ -1656,9 +1716,12 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
               toY: y,
               color: isOverLimit ? const Color(0xFFC23147) : const Color(0xFF8DB600),
               width: 16,
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(5)),
+              borderRadius: y >= 0
+                  ? const BorderRadius.vertical(top: Radius.circular(5))
+                  : const BorderRadius.vertical(bottom: Radius.circular(5)),
               backDrawRodData: BackgroundBarChartRodData(
                 show: true,
+                fromY: minY,
                 toY: maxY,
                 color: Colors.black.withValues(alpha: 0.04),
               ),
@@ -1789,6 +1852,13 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                                 strokeWidth: 1.2,
                                 dashArray: [4, 4],
                               ),
+                              if (limitMin != null)
+                                HorizontalLine(
+                                  y: limitMin,
+                                  color: const Color(0xFF2B6CB0).withValues(alpha: 0.6),
+                                  strokeWidth: 1.2,
+                                  dashArray: [4, 4],
+                                ),
                             ],
                           ),
                           titlesData: FlTitlesData(
@@ -1797,11 +1867,11 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                             leftTitles: AxisTitles(
                               sideTitles: SideTitles(
                                 showTitles: true,
-                                reservedSize: 28,
+                                reservedSize: 34,
                                 interval: yInterval,
                                 getTitlesWidget: (value, meta) {
                                   return Text(
-                                    '${value.toInt()}$unitSuffix',
+                                    '${value == value.roundToDouble() ? value.toInt() : value.toStringAsFixed(1)}${unitSuffix.length > 2 ? '' : unitSuffix}',
                                     style: const TextStyle(fontSize: 9.5, color: Color(0xFF888888)),
                                   );
                                 },
@@ -1812,7 +1882,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                                 showTitles: true,
                                 reservedSize: 22,
                                 getTitlesWidget: (value, meta) {
-                                  int idx = value.round();
+                                  final int idx = value.round();
                                   if (idx >= 0 && idx < timeLabels.length) {
                                     return Padding(
                                       padding: const EdgeInsets.only(top: 4.0),
@@ -1855,6 +1925,13 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                                 strokeWidth: 1.2,
                                 dashArray: [4, 4],
                               ),
+                              if (limitMin != null)
+                                HorizontalLine(
+                                  y: limitMin,
+                                  color: const Color(0xFF2B6CB0).withValues(alpha: 0.6),
+                                  strokeWidth: 1.2,
+                                  dashArray: [4, 4],
+                                ),
                             ],
                           ),
                           titlesData: FlTitlesData(
@@ -1863,11 +1940,11 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                             leftTitles: AxisTitles(
                               sideTitles: SideTitles(
                                 showTitles: true,
-                                reservedSize: 28,
+                                reservedSize: 34,
                                 interval: yInterval,
                                 getTitlesWidget: (value, meta) {
                                   return Text(
-                                    '${value.toInt()}$unitSuffix',
+                                    '${value == value.roundToDouble() ? value.toInt() : value.toStringAsFixed(1)}${unitSuffix.length > 2 ? '' : unitSuffix}',
                                     style: const TextStyle(fontSize: 9.5, color: Color(0xFF888888)),
                                   );
                                 },
@@ -1879,7 +1956,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                                 reservedSize: 22,
                                 interval: 1,
                                 getTitlesWidget: (value, meta) {
-                                  int idx = value.round();
+                                  final int idx = value.round();
                                   if (idx >= 0 && idx < timeLabels.length) {
                                     return Padding(
                                       padding: const EdgeInsets.only(top: 4.0),
@@ -2094,9 +2171,9 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
     }
     final int totalMin = tEnd.difference(t0).inMinutes;
 
-    List<String> timeLabels = [];
+    final List<String> timeLabels = [];
     for (int i = 0; i < 7; i++) {
-      DateTime slotTime = t0.add(Duration(minutes: (totalMin * (i / 6)).round()));
+      final DateTime slotTime = t0.add(Duration(minutes: (totalMin * (i / 6)).round()));
       if (i == 0) {
         timeLabels.add('${DateFormat('H:mm').format(slotTime)}\n(Início)');
       } else if (i == 6) {
@@ -2106,18 +2183,18 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
       }
     }
 
-    List<int> countsPerSlot = List.filled(7, 0);
+    final List<int> countsPerSlot = List.filled(7, 0);
     for (var o in _ocorrencias) {
       if (o.criadoEm != null) {
-        int mMin = o.criadoEm!.difference(t0).inMinutes;
-        int slot = ((mMin / totalMin) * 6.0).clamp(0.0, 6.0).round();
+        final int mMin = o.criadoEm!.difference(t0).inMinutes;
+        final int slot = ((mMin / totalMin) * 6.0).clamp(0.0, 6.0).round();
         countsPerSlot[slot]++;
       }
     }
 
-    List<BarChartGroupData> barGroups = [];
+    final List<BarChartGroupData> barGroups = [];
     for (int i = 0; i < 7; i++) {
-      int count = countsPerSlot[i];
+      final int count = countsPerSlot[i];
       barGroups.add(
         BarChartGroupData(
           x: i,
@@ -2180,7 +2257,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                     reservedSize: 32,
                     interval: 1,
                     getTitlesWidget: (value, meta) {
-                      int idx = value.round();
+                      final int idx = value.round();
                       if (idx >= 0 && idx < timeLabels.length) {
                         return Padding(
                           padding: const EdgeInsets.only(top: 4.0),
@@ -2298,7 +2375,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
             ),
           )
         else
-          ...sortedOcorrencias.take(5).map((o) => _buildAlertCard(o)),
+          ...sortedOcorrencias.take(5).map(_buildAlertCard),
       ],
     );
   }
@@ -2312,10 +2389,13 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
     Color alertColor = const Color(0xFFC23147);
     String unit = '';
 
-    if (tipoLower.contains('vibr')) {
+    if (AlertaFormatacao.viagem(o.tipo)) {
+      alertIcon = AlertaFormatacao.iconeViagem(o.tipo)!;
+      alertColor = AlertaFormatacao.corViagem(o.tipo);
+    } else if (tipoLower.contains('vibr')) {
       alertIcon = Icons.vibration_rounded;
       alertColor = const Color(0xFFE65100);
-      unit = 'G';
+      unit = ' m/s²';
     } else if (tipoLower.contains('umid')) {
       alertIcon = Icons.water_drop_outlined;
       alertColor = const Color(0xFF0288D1);
@@ -2329,7 +2409,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
       unit = '°C';
     }
 
-    final bool isResolvido = (o.status ?? '').toLowerCase() == 'resolvido';
+    final bool isResolvido = AlertaFormatacao.resolvido(o.status);
 
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
@@ -2371,7 +2451,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                   children: [
                     Expanded(
                       child: Text(
-                        o.tipo ?? 'Alerta de Telemetria',
+                        AlertaFormatacao.titulo(o.tipo),
                         style: TextStyle(
                           fontWeight: FontWeight.bold,
                           fontSize: 13,
@@ -2390,7 +2470,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
-                        isResolvido ? 'Resolvido' : (o.status ?? 'Pendente'),
+                        AlertaFormatacao.status(o.status),
                         style: TextStyle(
                           fontSize: 10,
                           fontWeight: FontWeight.bold,
@@ -2413,17 +2493,26 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
                         color: Color(0xFF333333),
                       ),
                     ),
-                    if (o.valorRegistrado != null) ...[
+                    if (AlertaFormatacao.viagem(o.tipo)) ...[
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          '• ${AlertaFormatacao.detalhe(o)}',
+                          style: const TextStyle(fontSize: 11, color: Color(0xFF555555)),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ] else if (o.valorRegistrado != null) ...[
                       const SizedBox(width: 6),
                       Text(
-                        '• Registrado: ${o.valorRegistrado}$unit',
+                        '• Registrado: ${AlertaFormatacao.numero(o.valorRegistrado!)}$unit',
                         style: const TextStyle(fontSize: 11, color: Color(0xFF555555)),
                       ),
                     ],
                     if (o.limiteConfigurado != null) ...[
                       const SizedBox(width: 4),
                       Text(
-                        '(Limite: ${o.limiteConfigurado}$unit)',
+                        '(Limite: ${AlertaFormatacao.numero(o.limiteConfigurado!)}$unit)',
                         style: const TextStyle(fontSize: 10.5, color: Color(0xFF888888)),
                       ),
                     ],
@@ -2474,7 +2563,7 @@ class _RelatoriosScreenState extends State<RelatoriosScreen> {
             ),
           )
         else
-          ..._viagens.map((v) => _buildViagemCard(v)),
+          ..._viagens.map(_buildViagemCard),
       ],
     );
   }

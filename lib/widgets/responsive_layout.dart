@@ -25,23 +25,27 @@ class ResponsiveLayoutHelper {
   }
 }
 
-/// Wrapper que centraliza e limita a largura máxima do conteúdo em telas grandes (Desktop/Tablet),
-/// mantendo preenchimento fluido e adaptado em telas móveis.
+/// Wrapper que centraliza na horizontal e limita a largura máxima do conteúdo
+/// em telas grandes (Desktop/Tablet). O conteúdo fica no TOPO da tela; só
+/// estados vazios ("nenhum veículo") usam [centralizarVertical].
 class ResponsiveContentWrapper extends StatelessWidget {
   final Widget child;
   final double maxWidth;
   final EdgeInsetsGeometry? padding;
+  final bool centralizarVertical;
 
   const ResponsiveContentWrapper({
     super.key,
     required this.child,
     this.maxWidth = ResponsiveBreakpoints.maxContentWidth,
     this.padding,
+    this.centralizarVertical = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    Widget content = Center(
+    Widget content = Align(
+      alignment: centralizarVertical ? Alignment.center : Alignment.topCenter,
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: maxWidth),
         child: child,

@@ -6,7 +6,13 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import '../../models/models.dart';
 import '../../services/supabase_service.dart';
+import '../../services/rota_service.dart';
 import '../../services/trip_service.dart';
+import '../../services/viagem_repositorio.dart';
+import '../../utils/alerta_formatacao.dart';
+import '../../services/veiculo_operador_service.dart';
+import '../../widgets/rota_layer.dart';
+import '../../widgets/seletor_veiculo.dart';
 import '../../widgets/custom_end_drawer.dart';
 import '../../widgets/watermark_background.dart';
 import '../../widgets/responsive_layout.dart';
@@ -38,8 +44,14 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
   double _mapZoom = 12.0;
   UsuarioModel? _perfil;
   DispositivoModel? _dispositivo;
+  final VeiculoOperadorService _veiculosOperador = VeiculoOperadorService();
+  List<DispositivoModel> _meusVeiculos = [];
+  /// Operador com mais de um veículo que ainda não escolheu qual controlar.
+  bool _precisaEscolherVeiculo = false;
   TripInfo? _activeTrip;
   LatLng? _originLatLng;
+  /// Última posição real do veículo (GPS); null quando o mapa usa o ponto padrão.
+  LatLng? _origemDoGps;
   LatLng? _destinationLatLng;
 
   @override
@@ -76,24 +88,17 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
       }
 
       if (targetId != null && targetId.isNotEmpty) {
+        try {
+          _meusVeiculos = await _supabase.getDispositivosByOperador(targetId);
+        } catch (_) {}
         if (_dispositivo == null) {
-          try {
-            final devices = await _supabase.getDispositivosByOperador(targetId);
-            if (devices.isNotEmpty) {
-              _dispositivo = devices.first;
-            }
-          } catch (_) {}
+          // Viagem em andamento > escolha salva > único veículo
+          _dispositivo = await _veiculosOperador.resolver(targetId, _meusVeiculos, tripService: _tripService);
+          _precisaEscolherVeiculo = _dispositivo == null && _meusVeiculos.length > 1;
         }
 
         // Carregar posição GPS mais recente do veículo
-        if (_dispositivo != null) {
-          try {
-            final latestMed = await _supabase.getLatestMedicao(_dispositivo!.id);
-            if (latestMed?.latitude != null && latestMed?.longitude != null) {
-              _originLatLng = LatLng(latestMed!.latitude!.toDouble(), latestMed.longitude!.toDouble());
-            }
-          } catch (_) {}
-        }
+        await _carregarPosicaoVeiculo();
 
         // Checar se já tem viagem ativa
         try {
@@ -112,6 +117,90 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
+
+    // Mais de um veículo e nenhuma escolha: pede para o operador escolher
+    if (_precisaEscolherVeiculo && mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _escolherVeiculo(obrigatorio: true));
+    }
+  }
+
+  Future<void> _carregarPosicaoVeiculo() async {
+    if (_dispositivo == null) return;
+    try {
+      final latestMed = await _supabase.getLatestMedicao(_dispositivo!.id);
+      _origemDoGps = null;
+      if (latestMed?.latitude != null && latestMed?.longitude != null) {
+        _originLatLng = LatLng(latestMed!.latitude!.toDouble(), latestMed.longitude!.toDouble());
+        _origemDoGps = _originLatLng;
+      }
+    } catch (_) {}
+  }
+
+  /// Abre a lista de veículos do operador e passa a controlar o escolhido.
+  Future<void> _escolherVeiculo({bool obrigatorio = false}) async {
+    if (_meusVeiculos.length < 2 || !mounted) return;
+    final escolhido = await mostrarSeletorVeiculo(
+      context,
+      _meusVeiculos,
+      atualId: _dispositivo?.id,
+      obrigatorio: obrigatorio,
+    );
+    if (escolhido == null || !mounted) return;
+
+    final operadorId = _perfil?.id ?? _supabase.currentUser?.id ?? '';
+    if (operadorId.isNotEmpty) {
+      await _veiculosOperador.salvarEscolha(operadorId, escolhido.id);
+    }
+    setState(() {
+      _dispositivo = escolhido;
+      _precisaEscolherVeiculo = false;
+      _originLatLng = null;
+    });
+    await _carregarPosicaoVeiculo();
+    if (!mounted) return;
+    setState(() => _originLatLng ??= const LatLng(-23.5505, -46.6333));
+    try {
+      _mapController.move(_destinationLatLng ?? _originLatLng!, _mapZoom);
+    } catch (_) {}
+  }
+
+  Widget _buildEscolhaVeiculoCard() {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: const [BoxShadow(color: Color(0x08000000), blurRadius: 10, offset: Offset(0, 3))],
+      ),
+      child: Column(
+        children: [
+          const Icon(Icons.local_shipping_outlined, size: 48, color: Color(0xFF8DB600)),
+          const SizedBox(height: 12),
+          Text(
+            'Você está vinculado a ${_meusVeiculos.length} veículos',
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Escolha qual veículo você vai controlar nesta viagem.',
+            style: TextStyle(fontSize: 13, color: Colors.black54),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 16),
+          ElevatedButton.icon(
+            onPressed: _escolherVeiculo,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFC23147),
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            icon: const Icon(Icons.swap_horiz, color: Colors.white),
+            label: const Text('Escolher veículo', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
   }
 
   void _selectDestinationPoint(LatLng point, {String? label}) {
@@ -227,6 +316,14 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
 
   String? get _estimatedDistanceText {
     if (_originLatLng == null || _destinationLatLng == null) return null;
+    // Distância pelas ruas quando a rota já foi calculada; senão, em linha reta.
+    final rota = RotaService.instancia.emCache(_originLatLng!, _destinationLatLng!);
+    if (rota != null) {
+      final tempo = rota.duracaoMin >= 60
+          ? '${rota.duracaoMin ~/ 60}h${(rota.duracaoMin % 60).round().toString().padLeft(2, '0')}'
+          : '${rota.duracaoMin.round()} min';
+      return '${rota.distanciaKm.toStringAsFixed(1).replaceAll('.', ',')} km · $tempo';
+    }
     const distance = Distance();
     final km = distance.as(LengthUnit.Kilometer, _originLatLng!, _destinationLatLng!);
     if (km < 1) {
@@ -299,6 +396,8 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
         vehicleModel: _dispositivo?.modeloVeiculo,
         destinationLatitude: _destinationLatLng?.latitude,
         destinationLongitude: _destinationLatLng?.longitude,
+        originLatitude: _origemDoGps?.latitude,
+        originLongitude: _origemDoGps?.longitude,
       );
 
       HapticFeedback.mediumImpact();
@@ -320,7 +419,10 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Erro ao iniciar viagem: $e', style: const TextStyle(color: Colors.white)),
+          content: Text(
+            e is ViagemException ? e.mensagem : 'Erro ao iniciar viagem: ${SupabaseService.formatarErro(e)}',
+            style: const TextStyle(color: Colors.white),
+          ),
           backgroundColor: const Color(0xFFC23147),
         ),
       );
@@ -401,7 +503,7 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
                           const SizedBox(height: 16),
                         ],
                         if (_dispositivo == null) ...[
-                          _buildNoDeviceCard(),
+                          if (_precisaEscolherVeiculo) _buildEscolhaVeiculoCard() else _buildNoDeviceCard(),
                         ] else ...[
                           _buildVehicleCard(),
                           const SizedBox(height: 16),
@@ -496,11 +598,11 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          const Row(
             children: [
-              const Icon(Icons.navigation_rounded, color: Color(0xFF2E7D32), size: 24),
-              const SizedBox(width: 8),
-              const Expanded(
+              Icon(Icons.navigation_rounded, color: Color(0xFF2E7D32), size: 24),
+              SizedBox(width: 8),
+              Expanded(
                 child: Text(
                   'Você já possui uma viagem em andamento!',
                   style: TextStyle(
@@ -677,7 +779,7 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
                   const Text('Limite Térmico', style: TextStyle(fontSize: 11, color: Colors.black45)),
                   const SizedBox(height: 2),
                   Text(
-                    '${dev.temperaturaMinima?.toStringAsFixed(1) ?? "--"}°C a ${dev.temperaturaMaxima?.toStringAsFixed(1) ?? "--"}°C',
+                    AlertaFormatacao.faixa(dev.temperaturaMinima, dev.temperaturaMaxima, '°C'),
                     style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Colors.black87),
                   ),
                 ],
@@ -688,7 +790,7 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
                   const Text('Umidade Permitida', style: TextStyle(fontSize: 11, color: Colors.black45)),
                   const SizedBox(height: 2),
                   Text(
-                    '${dev.umidadeMinima?.toStringAsFixed(0) ?? "--"}% a ${dev.umidadeMaxima?.toStringAsFixed(0) ?? "--"}%',
+                    AlertaFormatacao.faixa(dev.umidadeMinima, dev.umidadeMaxima, '%'),
                     style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Colors.black87),
                   ),
                 ],
@@ -706,6 +808,21 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
               ),
             ],
           ),
+          // Troca de veículo: só sem viagem em andamento (a viagem é do veículo)
+          if (_meusVeiculos.length > 1 && _activeTrip == null) ...[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: _escolherVeiculo,
+                icon: const Icon(Icons.swap_horiz, size: 18, color: Color(0xFFC23147)),
+                label: Text(
+                  'Trocar veículo (${_meusVeiculos.length})',
+                  style: const TextStyle(color: Color(0xFFC23147), fontWeight: FontWeight.bold),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -897,7 +1014,7 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
   Widget _buildDestinationMapSection() {
     final initialPos = _destinationLatLng ?? _originLatLng ?? const LatLng(-23.5505, -46.6333);
 
-    return Container(
+    return DecoratedBox(
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(14),
@@ -941,8 +1058,8 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
                 const Spacer(),
                 InkWell(
                   onTap: _abrirModalMapaCompleto,
-                  child: Row(
-                    children: const [
+                  child: const Row(
+                    children: [
                       Icon(Icons.fullscreen_rounded, size: 16, color: Color(0xFFC23147)),
                       SizedBox(width: 2),
                       Text(
@@ -977,14 +1094,13 @@ class _IniciarViagemScreenState extends State<IniciarViagemScreen> {
                         userAgentPackageName: 'com.example.nutriguard',
                       ),
                       if (_originLatLng != null && _destinationLatLng != null)
-                        PolylineLayer(
-                          polylines: [
-                            Polyline(
-                              points: [_originLatLng!, _destinationLatLng!],
-                              color: const Color(0xFFC23147),
-                              strokeWidth: 3.5,
-                            ),
-                          ],
+                        RotaLayer(
+                          origem: _originLatLng!,
+                          destino: _destinationLatLng!,
+                          espessura: 3.5,
+                          aoCalcular: (_) {
+                            if (mounted) setState(() {}); // atualiza a distância da rota
+                          },
                         ),
                       MarkerLayer(
                         markers: [
@@ -1258,13 +1374,13 @@ class _FullScreenMapPickerState extends State<_FullScreenMapPicker> {
           ),
           const Divider(height: 1, color: Colors.black12),
           // Search & Hints
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             child: Row(
               children: [
-                const Icon(Icons.info_outline, size: 16, color: Color(0xFF8DB600)),
-                const SizedBox(width: 6),
-                const Expanded(
+                Icon(Icons.info_outline, size: 16, color: Color(0xFF8DB600)),
+                SizedBox(width: 6),
+                Expanded(
                   child: Text(
                     'Toque em qualquer ponto do mapa para posicionar a bandeira de destino.',
                     style: TextStyle(fontSize: 12, color: Colors.black87),
@@ -1290,15 +1406,7 @@ class _FullScreenMapPickerState extends State<_FullScreenMapPicker> {
                       userAgentPackageName: 'com.example.nutriguard',
                     ),
                     if (widget.initialOrigin != null && _selectedPoint != null)
-                      PolylineLayer(
-                        polylines: [
-                          Polyline(
-                            points: [widget.initialOrigin!, _selectedPoint!],
-                            color: const Color(0xFFC23147),
-                            strokeWidth: 4,
-                          ),
-                        ],
-                      ),
+                      RotaLayer(origem: widget.initialOrigin!, destino: _selectedPoint!),
                     MarkerLayer(
                       markers: [
                         if (widget.initialOrigin != null)

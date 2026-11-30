@@ -25,9 +25,7 @@ void main() {
       modeloVeiculo: 'Volvo FH 540',
     );
 
-    setUp(() {
-      adminContext.clearAll();
-    });
+    setUp(adminContext.clearAll);
 
     testWidgets('1. DeviceCard has Ver mais button that triggers onTap callback with device context', (tester) async {
       bool tapped = false;
@@ -116,16 +114,16 @@ void main() {
 
       // Button must say 'Ver frota', eliminating ambiguity with device cards
       expect(find.text('Ver frota'), findsOneWidget);
-      expect(find.text('Veículos na frota'), findsOneWidget);
-      expect(find.text('5'), findsOneWidget);
+      // Quantidade de veículos fica sob o nome do gerente: "5 veículos"
+      expect(find.text('5 veículos'), findsOneWidget);
 
       // Tap 'Ver frota'
       await tester.tap(find.text('Ver frota'));
       await tester.pumpAndSettle();
       expect(fleetTapped, isTrue);
 
-      // Tap 'Veículos na frota'
-      await tester.tap(find.text('Veículos na frota'));
+      // Tap na quantidade de veículos
+      await tester.tap(find.text('5 veículos'));
       await tester.pumpAndSettle();
       expect(vehiclesTapped, isTrue);
     });

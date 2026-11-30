@@ -73,9 +73,25 @@ O banco é **PostgreSQL** (Supabase), com políticas de **RLS (Row Level Securit
 | `Frotas`        | Agrupamento de veículos                                                  | `id`, `nome`, `id_gerente` (referência ao usuário que gerencia a frota)                                                                                |
 | `Dispositivos`  | Aparelhos IoT rastreadores/sensores                                      | `id`, `id_frota`, `id_operador`, `nome_dispositivo`, `temperatura_maxima`, `temperatura_minima`, `limite_vibracao`, ...                                |
 | `medicoes`      | Dados recebidos constantemente dos sensores                              | `id`, `id_dispositivo`, `temperatura`, `umidade`, `vibracao`, `porta_aberta`, `latitude`, `longitude`, `bateria`                                       |
-| `ocorrencias`   | Alertas gerados quando uma medição ultrapassa os limites do dispositivo  | —                                                                                                                                                      |
+| `ocorrencias`   | Alertas gerados quando uma medição ultrapassa os limites do dispositivo  | `id_dispositivo`, `id_medicao`, `tipo`, `valor_registrado`, `limite_configurado`, `status`                                                             |
+| `viagens`       | Viagens iniciadas e finalizadas pelos operadores                         | `id_dispositivo`, `id_operador`, `destino`, `status` (`em_andamento`/`finalizada`), `iniciado_em`, `finalizado_em`, `duracao_minutos`                  |
+| `fins_viagem`   | Relatório de parada preenchido ao finalizar a viagem                     | `id_viagem`, `motivo`, `rua`, `bairro`, `cidade`, `anexos`                                                                                             |
 
 > **Trigger `on_auth_user_created`:** copia automaticamente os dados de `auth.users` para a tabela `Usuarios` no momento do cadastro.
+>
+> **Alertas automáticos:** `trg_alertas_da_medicao` cria a ocorrência quando uma leitura do ESP32 sai dos limites do veículo (só quando a condição começa, para não repetir a cada envio). `trg_alerta_fim_viagem` avisa gerente e ADM quando uma viagem termina — `viagem_finalizada` (com relatório de parada) ou `viagem_encerrada_sem_relatorio`.
+
+### Scripts SQL (executar no SQL Editor do Supabase, nesta ordem)
+
+```
+1. create_viagens_e_refatoracao_fins_viagem.sql → tabelas viagens e fins_viagem
+2. multiempresa.sql          → empresas, perfis, RLS e funções (enviar_medicao do ESP32)
+3. correcoes_auditoria.sql   → ajustes de segurança e exclusão de veículos
+4. viagens_alertas.sql       → uma viagem aberta por veículo/operador + alerta de fim de viagem
+5. alertas_medicoes.sql      → alertas gerados a partir das leituras do ESP32
+6. tempo_real.sql            → publica medicoes/ocorrencias/viagens no Supabase Realtime
+(opcional) seed_demo_completo.sql → empresa de demonstração (defina v_senha antes)
+```
 
 ### Storage
 
@@ -108,6 +124,19 @@ flutter run -d chrome
 ```
 
 > ⚠ Certifique-se de que a **URL** e a **anon key** do seu projeto Supabase estão configuradas na inicialização do app.
+
+**Versão web para apresentação (sem depender de CDN — redes com bloqueio):**
+
+```bash
+flutter build web --release --no-web-resources-cdn
+cd build/web && python3 -m http.server 8086
+```
+
+Depois de recompilar, recarregue o navegador com **Ctrl+Shift+R**.
+
+### ESP32 no Wokwi
+
+O circuito e o firmware ficam em [`wokwi/`](./wokwi). O ESP32 conecta no `Wokwi-GUEST`, envia temperatura, umidade, vibração, porta, bateria e GPS simulado **a cada 5 s** por HTTPS para a função `enviar_medicao`, identificado pelo **token do dispositivo** (gerado no app: *Listar dispositivos → ícone da chave*). O token nunca vai para o repositório. O app recebe as leituras em tempo real pelo Supabase Realtime, com consulta periódica de reserva se o websocket estiver bloqueado. Mantenha a aba do Wokwi visível: em segundo plano o navegador pausa a simulação.
 
 ---
 

@@ -2,11 +2,15 @@ import 'package:flutter/material.dart';
 import 'dart:async';
 import '../../services/supabase_service.dart';
 import '../../services/trip_service.dart';
+import '../../services/veiculo_operador_service.dart';
 import '../../models/models.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import '../../widgets/custom_bottom_nav_bar.dart';
 import '../../widgets/custom_end_drawer.dart';
+import '../../widgets/rota_layer.dart';
+import '../../services/tempo_real_service.dart';
+import '../../widgets/selo_sinal_sensor.dart';
 import '../../services/admin_context_service.dart';
 
 class GpsScreen extends StatefulWidget {
@@ -25,7 +29,16 @@ class GpsScreen extends StatefulWidget {
   State<GpsScreen> createState() => _GpsScreenState();
 }
 
-class _GpsScreenState extends State<GpsScreen> {
+class _GpsScreenState extends State<GpsScreen> with OuveTempoReal {
+  @override
+  Iterable<String>? get idsEmTela => _dispositivos.map((d) => d.id);
+
+  @override
+  Duration get intervaloMinimo => const Duration(seconds: 2);
+
+  @override
+  void aoMudarNoBanco() => _refreshLocations();
+
   bool _isPanelExpanded = false;
   late final SupabaseService _supabase;
   late final TripService _tripService;
@@ -38,6 +51,8 @@ class _GpsScreenState extends State<GpsScreen> {
   TripInfo? _selectedTripInfo;
   DispositivoModel? _selectedDevice;
   Timer? _timer;
+  bool _isRefreshing = false;
+  DateTime? _lastRefreshAt;
   final MapController _mapController = MapController();
 
   @override
@@ -49,7 +64,8 @@ class _GpsScreenState extends State<GpsScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _fetchData();
     });
-    _timer = Timer.periodic(const Duration(seconds: 30), (_) {
+    // O ESP32 envia a cada poucos segundos: posição atualizada a cada 5 s.
+    _timer = Timer.periodic(const Duration(seconds: 5), (_) {
       _refreshLocations();
     });
   }
@@ -69,6 +85,7 @@ class _GpsScreenState extends State<GpsScreen> {
 
   Future<void> _fetchData() async {
     setState(() => _isLoading = true);
+    _lastRefreshAt = null;
     try {
       final user = _supabase.currentUser;
       if (user == null) {
@@ -97,9 +114,9 @@ class _GpsScreenState extends State<GpsScreen> {
         devs = await _supabase.getDispositivos();
       } else if (_userRole == 'gerente') {
         final frotas = await _supabase.getFrotasByGerente(user.id);
-        for (var f in frotas) {
-          final fleetDevs = await _supabase.getDispositivosByFrota(f.id);
-          devs.addAll(fleetDevs);
+        final fleetDevs = await Future.wait(frotas.map((f) => _supabase.getDispositivosByFrota(f.id)));
+        for (final lista in fleetDevs) {
+          devs.addAll(lista);
         }
       } else {
         // Operador
@@ -113,8 +130,8 @@ class _GpsScreenState extends State<GpsScreen> {
       if (target != null && devs.any((d) => d.id == target.id)) {
         _selectedDevice = devs.firstWhere((d) => d.id == target.id);
       } else if (_userRole == 'operador' && devs.isNotEmpty) {
-        // Operador tem acesso apenas ao seu próprio veículo
-        _selectedDevice = devs.first;
+        // Operador: veículo da viagem em andamento > escolha salva > primeiro
+        _selectedDevice = await VeiculoOperadorService().resolver(user.id, devs, tripService: _tripService) ?? devs.first;
       } else if (devs.length == 1) {
         _selectedDevice = devs.first;
       } else {
@@ -144,19 +161,14 @@ class _GpsScreenState extends State<GpsScreen> {
     try {
       final user = _supabase.currentUser;
       final currentUserId = user?.id ?? '';
-      final Set<String> inTrip = {};
-
-      for (final d in _dispositivos) {
-        final active = await _tripService.isDeviceInTrip(d.id, operatorId: d.idOperador);
-        if (active) inTrip.add(d.id);
-      }
+      final Set<String> inTrip = {
+        ...await _tripService.devicesInTrip(_dispositivos.map((d) => d.id).toList()),
+      };
 
       TripInfo? trip;
       if (_selectedDevice != null) {
-        trip = await _tripService.getActiveTripByDevice(
-          _selectedDevice!.id,
-          operatorId: _selectedDevice!.idOperador ?? currentUserId,
-        );
+        // Viagem deste veículo (de qualquer operador).
+        trip = await _tripService.getActiveTripByDevice(_selectedDevice!.id);
       }
 
       if (trip == null && _userRole == 'operador' && currentUserId.isNotEmpty) {
@@ -178,39 +190,40 @@ class _GpsScreenState extends State<GpsScreen> {
   }
 
   Future<void> _refreshLocations() async {
-    if (_dispositivos.isEmpty) return;
+    if (_dispositivos.isEmpty || _isRefreshing) return;
+    _isRefreshing = true;
     try {
-      List<String> ids = _dispositivos.map((d) => d.id).toList();
-      DateTime agora = DateTime.now();
-      DateTime inicio = agora.subtract(const Duration(days: 30));
-      
-      final medicoes = await _supabase.getMedicoesFiltro(ids, inicio, agora);
-      
-      Map<String, MedicaoModel> latest = {};
-      for (var m in medicoes) {
-        if (m.latitude != null && m.longitude != null && m.idDispositivo != null) {
-          if (!latest.containsKey(m.idDispositivo)) {
-            latest[m.idDispositivo!] = m;
-          } else {
-            if (m.registradoEm!.isAfter(latest[m.idDispositivo!]!.registradoEm!)) {
-              latest[m.idDispositivo!] = m;
+      final ids = _dispositivos.map((d) => d.id).toList();
+      final agora = DateTime.now();
+      // Primeiro ciclo: só a última medição de cada veículo, em paralelo (o mapa
+      // precisa apenas da posição atual; buscar 30 dias de todos levava ~6 s).
+      // Ciclos seguintes: apenas o que chegou desde a última atualização.
+      final primeiroCiclo = _lastRefreshAt == null;
+      final Map<String, MedicaoModel> latest = primeiroCiclo ? {} : Map.of(_latestMedicoes);
+
+      if (primeiroCiclo) {
+        final ultimas = await Future.wait(_dispositivos.map((d) => _supabase.getLatestMedicao(d.id)));
+        for (var i = 0; i < _dispositivos.length; i++) {
+          final m = ultimas[i];
+          if (m != null && m.latitude != null && m.longitude != null) latest[_dispositivos[i].id] = m;
+        }
+      } else {
+        final inicio = _lastRefreshAt!.subtract(const Duration(minutes: 2));
+        final medicoes = await _supabase.getMedicoesFiltro(ids, inicio, agora);
+        for (final m in medicoes) {
+          final id = m.idDispositivo;
+          if (m.latitude != null && m.longitude != null && id != null) {
+            final atual = latest[id];
+            if (atual == null || m.registradoEm!.isAfter(atual.registradoEm!)) {
+              latest[id] = m;
             }
           }
         }
       }
 
-      // Fallback: se algum dispositivo não tiver sido capturado no filtro, busca última medição direta
-      for (var d in _dispositivos) {
-        if (!latest.containsKey(d.id)) {
-          final mDirect = await _supabase.getLatestMedicao(d.id);
-          if (mDirect != null && mDirect.latitude != null && mDirect.longitude != null) {
-            latest[d.id] = mDirect;
-          }
-        }
-      }
-
+      _lastRefreshAt = agora;
       await _updateTripStatus();
-      
+
       if (mounted) {
         setState(() {
           _latestMedicoes = latest;
@@ -218,6 +231,8 @@ class _GpsScreenState extends State<GpsScreen> {
       }
     } catch (e) {
       debugPrint('Erro atualizar location: $e');
+    } finally {
+      _isRefreshing = false;
     }
   }
 
@@ -346,8 +361,8 @@ class _GpsScreenState extends State<GpsScreen> {
                 ),
               ],
             ),
-            child: Column(
-              children: const [
+            child: const Column(
+              children: [
                 Icon(Icons.location_searching, size: 56, color: Color(0xFFC23147)),
                 SizedBox(height: 12),
                 Text(
@@ -650,17 +665,17 @@ class _GpsScreenState extends State<GpsScreen> {
   }
 
   Widget _buildMapBackground() {
-    List<Marker> markers = [];
+    final List<Marker> markers = [];
     final bool isSelectedInTrip = _selectedDevice != null && (
       _devicesInTrip.contains(_selectedDevice!.id) ||
       (_userRole == 'operador' && _selectedTripInfo != null)
     );
 
     for (var d in _dispositivos) {
-      var m = _latestMedicoes[d.id];
+      final m = _latestMedicoes[d.id];
       if (m != null && m.latitude != null && m.longitude != null) {
-        bool isSelected = _selectedDevice?.id == d.id;
-        bool devInTrip = _devicesInTrip.contains(d.id) || (isSelected && isSelectedInTrip);
+        final bool isSelected = _selectedDevice?.id == d.id;
+        final bool devInTrip = _devicesInTrip.contains(d.id) || (isSelected && isSelectedInTrip);
 
         markers.add(
           Marker(
@@ -738,7 +753,9 @@ class _GpsScreenState extends State<GpsScreen> {
     }
 
     // Traçado da rota e marcador de destino se houver viagem ativa com coordenadas
-    List<Polyline> polylines = [];
+    final List<Polyline> polylines = [];
+    LatLng? rotaOrigem;
+    LatLng? rotaDestino;
     if (isSelectedInTrip && _selectedTripInfo != null &&
         _selectedTripInfo!.destinationLatitude != null &&
         _selectedTripInfo!.destinationLongitude != null) {
@@ -798,18 +815,10 @@ class _GpsScreenState extends State<GpsScreen> {
         ),
       );
 
-      var currentMed = _latestMedicoes[_selectedDevice!.id];
+      final currentMed = _latestMedicoes[_selectedDevice!.id];
       if (currentMed != null && currentMed.latitude != null && currentMed.longitude != null) {
-        polylines.add(
-          Polyline(
-            points: [
-              LatLng(currentMed.latitude!.toDouble(), currentMed.longitude!.toDouble()),
-              destLatLng,
-            ],
-            strokeWidth: 4.0,
-            color: const Color(0xFFC23147),
-          ),
-        );
+        rotaOrigem = LatLng(currentMed.latitude!.toDouble(), currentMed.longitude!.toDouble());
+        rotaDestino = destLatLng;
       }
     }
 
@@ -837,13 +846,16 @@ class _GpsScreenState extends State<GpsScreen> {
         ),
         if (polylines.isNotEmpty)
           PolylineLayer(polylines: polylines),
+        // Caminho pelas ruas da posição atual do veículo até o destino da viagem.
+        if (rotaOrigem != null && rotaDestino != null)
+          RotaLayer(origem: rotaOrigem, destino: rotaDestino),
         MarkerLayer(markers: markers),
       ],
     );
   }
 
   Widget _buildMapActionButtons() {
-    return Container(
+    return DecoratedBox(
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(12),
@@ -860,7 +872,7 @@ class _GpsScreenState extends State<GpsScreen> {
         children: [
           IconButton(
             icon: const Icon(Icons.refresh, color: Colors.black87, size: 22),
-            onPressed: () => _refreshLocations(),
+            onPressed: _refreshLocations,
             constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
             padding: EdgeInsets.zero,
           ),
@@ -869,7 +881,7 @@ class _GpsScreenState extends State<GpsScreen> {
             icon: const Icon(Icons.my_location, color: Color(0xFFC23147), size: 22),
             onPressed: () {
               if (_selectedDevice != null && _latestMedicoes.containsKey(_selectedDevice!.id)) {
-                var m = _latestMedicoes[_selectedDevice!.id]!;
+                final m = _latestMedicoes[_selectedDevice!.id]!;
                 if (m.latitude != null && m.longitude != null) {
                   _mapController.move(LatLng(m.latitude!.toDouble(), m.longitude!.toDouble()), 16.0);
                 }
@@ -888,7 +900,7 @@ class _GpsScreenState extends State<GpsScreen> {
       return const SizedBox.shrink();
     }
 
-    var m = _latestMedicoes[_selectedDevice!.id];
+    final m = _latestMedicoes[_selectedDevice!.id];
     final bool isInTrip = _selectedDevice != null && (
       _devicesInTrip.contains(_selectedDevice!.id) ||
       (_userRole == 'operador' && _selectedTripInfo != null)
@@ -910,7 +922,7 @@ class _GpsScreenState extends State<GpsScreen> {
       statusStr = 'Em trânsito';
       statusColor = const Color(0xFF2E7D32);
     } else if (m != null && m.registradoEm != null) {
-      bool isRecent = DateTime.now().difference(m.registradoEm!).inHours < 2;
+      final bool isRecent = DateTime.now().difference(m.registradoEm!).inHours < 2;
       statusStr = isRecent ? 'Parado' : 'Parado / Offline';
       statusColor = isRecent ? const Color(0xFF1565C0) : Colors.black45;
     } else {
@@ -1012,6 +1024,8 @@ class _GpsScreenState extends State<GpsScreen> {
                           ),
                         ],
                       ),
+                      const SizedBox(height: 4),
+                      SeloSinalSensor(ultimaLeitura: m?.registradoEm),
                     ],
                   ),
                 ),

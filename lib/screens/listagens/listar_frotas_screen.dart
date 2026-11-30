@@ -55,8 +55,8 @@ class _ListarFrotasScreenState extends State<ListarFrotasScreen> {
       final frotas = res[0] as List<FrotaModel>;
       final dispositivos = res[1] as List<DispositivoModel>;
 
-      Map<String, String> gerentesMap = {};
-      Map<String, int> countsMap = {};
+      final Map<String, String> gerentesMap = {};
+      final Map<String, int> countsMap = {};
 
       final gerenteIds = frotas.map((f) => f.idGerente).whereType<String>().toSet();
       final perfilEntries = await Future.wait(
@@ -96,7 +96,7 @@ class _ListarFrotasScreenState extends State<ListarFrotasScreen> {
     final perfil = await _supabase.getUsuarioPerfil(currentUserId);
     final role = perfil?.role ?? '';
     
-    List<String> allowedRoles = ['admin', 'gerente'];
+    final List<String> allowedRoles = ['admin', 'gerente'];
 
     if (!allowedRoles.contains(role)) {
       if (mounted) {
@@ -218,6 +218,8 @@ class _ListarFrotasScreenState extends State<ListarFrotasScreen> {
                                   confirmDismiss: (direction) async {
                                     HapticFeedback.mediumImpact();
                                     if (direction == DismissDirection.endToStart) {
+                                      // Só o ADM exclui frotas (o gerente apenas vê a sua).
+                                      if (_userRole != 'admin') return false;
                                       return await _showDeleteDialog(context, fleet);
                                     } else {
                                       // Edit Action
@@ -259,10 +261,12 @@ class _ListarFrotasScreenState extends State<ListarFrotasScreen> {
                                             if (res == true || mounted) _fetchData();
                                           }
                                         : null,
-                                    onDelete: () {
-                                      HapticFeedback.mediumImpact();
-                                      _showDeleteDialog(context, fleet);
-                                    },
+                                    onDelete: _userRole == 'admin'
+                                        ? () {
+                                            HapticFeedback.mediumImpact();
+                                            _showDeleteDialog(context, fleet);
+                                          }
+                                        : null,
                                     onTap: () {
                                       if (_userRole == 'admin') {
                                         AdminContextService().setFrota(fleet);
@@ -332,7 +336,7 @@ class FleetCard extends StatelessWidget {
   final String gerenteName;
   final int deviceCount;
   final VoidCallback? onEdit;
-  final VoidCallback onDelete;
+  final VoidCallback? onDelete;
   final VoidCallback onTap;
   final VoidCallback? onTapVehicles;
 
@@ -342,7 +346,7 @@ class FleetCard extends StatelessWidget {
     required this.gerenteName,
     required this.deviceCount,
     this.onEdit,
-    required this.onDelete,
+    this.onDelete,
     required this.onTap,
     this.onTapVehicles,
   });
@@ -374,8 +378,8 @@ class FleetCard extends StatelessWidget {
                 Hero(
                   tag: 'fleet_icon_${fleet.id}',
                   child: Container(
-                    width: 60,
-                    height: 60,
+                    width: 48,
+                    height: 48,
                     decoration: BoxDecoration(
                       color: const Color(0xFFC8E569),
                       borderRadius: BorderRadius.circular(12),
@@ -384,11 +388,11 @@ class FleetCard extends StatelessWidget {
                     child: const Icon(
                       Icons.fire_truck_outlined,
                       color: Color(0xFF333333),
-                      size: 32,
+                      size: 26,
                     ),
                   ),
                 ),
-                const SizedBox(width: 16),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -402,9 +406,10 @@ class FleetCard extends StatelessWidget {
                             style: const TextStyle(
                               color: Colors.black,
                               fontWeight: FontWeight.w800,
-                              fontSize: 16,
+                              fontSize: 15,
+                              height: 1.2,
                             ),
-                            maxLines: 1,
+                            maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
@@ -419,9 +424,37 @@ class FleetCard extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
+                      const SizedBox(height: 4),
+                      // Quantidade de veículos (toque abre a lista da frota).
+                      GestureDetector(
+                        onTap: () {
+                          if (onTapVehicles != null) {
+                            onTapVehicles!();
+                          } else {
+                            Navigator.pushNamed(context, '/listar-dispositivos', arguments: fleet);
+                          }
+                        },
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.local_shipping_outlined, size: 13, color: Colors.grey.shade700),
+                            const SizedBox(width: 4),
+                            AnimatedCounterText(
+                              value: deviceCount,
+                              suffix: deviceCount == 1 ? ' veículo' : ' veículos',
+                              style: TextStyle(
+                                color: Colors.grey.shade800,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ],
                   ),
                 ),
+                const SizedBox(width: 8),
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
@@ -437,46 +470,16 @@ class FleetCard extends StatelessWidget {
                           ),
                           const SizedBox(width: 8),
                         ],
-                        IconButton(
-                          icon: const Icon(Icons.delete_outline, color: Color(0xFFC23147), size: 20),
-                          onPressed: onDelete,
-                          constraints: const BoxConstraints(),
-                          padding: EdgeInsets.zero,
-                        ),
+                        if (onDelete != null)
+                          IconButton(
+                            icon: const Icon(Icons.delete_outline, color: Color(0xFFC23147), size: 20),
+                            onPressed: onDelete,
+                            constraints: const BoxConstraints(),
+                            padding: EdgeInsets.zero,
+                          ),
                       ],
                     ),
-                    const SizedBox(height: 4),
-                    GestureDetector(
-                      onTap: () {
-                        if (onTapVehicles != null) {
-                          onTapVehicles!();
-                        } else {
-                          Navigator.pushNamed(context, '/listar-dispositivos', arguments: fleet);
-                        }
-                      },
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          Text(
-                            'Veículos na frota',
-                            style: TextStyle(
-                              color: Colors.grey.shade600,
-                              fontSize: 10,
-                            ),
-                            textAlign: TextAlign.right,
-                          ),
-                          AnimatedCounterText(
-                            value: deviceCount,
-                            style: const TextStyle(
-                              color: Colors.black,
-                              fontWeight: FontWeight.w800,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 10),
                     Material(
                       color: const Color(0xFFC23147),
                       borderRadius: BorderRadius.circular(6),

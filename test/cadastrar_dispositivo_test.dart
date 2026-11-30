@@ -130,7 +130,8 @@ void main() {
 
       // Unit badges: 2x °C, 3x %, 1x s
       expect(find.text('°C'), findsNWidgets(2));
-      expect(find.text('%'), findsNWidgets(3));
+      expect(find.text('%'), findsNWidgets(2)); // umidade e sensibilidade
+      expect(find.text('m/s²'), findsOneWidget); // limite de vibração
       expect(find.text('s'), findsOneWidget);
 
       // Submit button
@@ -238,7 +239,7 @@ void main() {
 
     test('4. SupabaseService.formatarErro formats id_frota not-null constraint error', () {
       // Simulate raw PostgrestException from Postgres constraint 23502
-      final error = PostgrestException(
+      const error = PostgrestException(
         message: 'null value in column "id_frota" of relation "Dispositivos" violates not-null constraint',
         code: '23502',
       );

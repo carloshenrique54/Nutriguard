@@ -6,6 +6,7 @@ import '../../services/admin_context_service.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../models/models.dart';
 import '../../widgets/watermark_background.dart';
+import '../../utils/rota_inicial.dart';
 import '../../widgets/responsive_layout.dart';
 
 class VeiculoItem {
@@ -41,6 +42,9 @@ class _CriarFrotaScreenState extends State<CriarFrotaScreen> {
   final SupabaseService _supabase = SupabaseService();
   String? _selectedGerenteId;
   List<VeiculoItem> veiculos = [];
+
+  Widget _ocupaEspacoDaLista({required Widget child}) =>
+      (!_isLoading && veiculos.isEmpty) ? child : Expanded(child: child);
   List<UsuarioModel> _gerentes = [];
   bool _isLoading = true;
   bool _isSubmitting = false;
@@ -271,9 +275,12 @@ class _CriarFrotaScreenState extends State<CriarFrotaScreen> {
         final newFrota = FrotaModel.fromJson(response);
         final newFrotaId = newFrota.id;
 
-        // Atualizar o id_frota nos dispositivos selecionados (se houver algum)
-        for (var devId in selectedDevices) {
-          await Supabase.instance.client.from('Dispositivos').update({'id_frota': newFrotaId}).eq('id', devId);
+        // Atualizar o id_frota nos dispositivos selecionados (se houver algum) em lote
+        if (selectedDevices.isNotEmpty) {
+          await Supabase.instance.client
+              .from('Dispositivos')
+              .update({'id_frota': newFrotaId})
+              .inFilter('id', selectedDevices);
         }
 
         // Ativa imediatamente a nova frota no contexto administrativo
@@ -330,14 +337,14 @@ class _CriarFrotaScreenState extends State<CriarFrotaScreen> {
     final perfil = await _supabase.getUsuarioPerfil(currentUserId);
     final role = perfil?.role ?? '';
     
-    List<String> allowedRoles = ['admin'];
+    final List<String> allowedRoles = ['admin'];
 
     if (!allowedRoles.contains(role)) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Acesso negado para seu perfil', style: TextStyle(color: Colors.white)), backgroundColor: Colors.red),
         );
-        Navigator.pushReplacementNamed(context, '/login');
+        Navigator.pushReplacementNamed(context, RotaInicial.paraPapel(role));
       }
     }
   }
@@ -548,6 +555,31 @@ class _CriarFrotaScreenState extends State<CriarFrotaScreen> {
                   ),
                 ),
               ),
+              if (!_isLoading && _gerentes.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Cada frota precisa de um gerente sem frota. Cadastre um gerente primeiro.',
+                          style: TextStyle(color: Colors.black54, fontSize: 12),
+                        ),
+                      ),
+                      TextButton.icon(
+                        key: const Key('cadastrar_gerente_atalho'),
+                        onPressed: _isSubmitting
+                            ? null
+                            : () async {
+                                await Navigator.pushNamed(context, '/cadastrar-funcionario');
+                                if (mounted) _fetchData();
+                              },
+                        icon: const Icon(Icons.person_add_alt_1, size: 18, color: Color(0xFFC23147)),
+                        label: const Text('Cadastrar gerente', style: TextStyle(color: Color(0xFFC23147), fontWeight: FontWeight.bold)),
+                      ),
+                    ],
+                  ),
+                ),
 
               // 4. CABEÇALHO DA LISTA DE VEÍCULOS
               const SizedBox(height: 24),
@@ -587,8 +619,9 @@ class _CriarFrotaScreenState extends State<CriarFrotaScreen> {
               ),
               const SizedBox(height: 8),
               
-              // 5. LISTA DE VEÍCULOS (Expanded)
-              Expanded(
+              // 5. LISTA DE VEÍCULOS: ocupa o espaço livre; sem veículos, só o
+              // tamanho da mensagem (sem uma caixa branca enorme vazia).
+              _ocupaEspacoDaLista(
                 child: Container(
                   decoration: BoxDecoration(
                     color: Colors.white,

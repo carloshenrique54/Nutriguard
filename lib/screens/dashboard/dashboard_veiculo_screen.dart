@@ -1,13 +1,19 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../widgets/custom_bottom_nav_bar.dart';
 import '../../widgets/custom_end_drawer.dart';
 import '../../services/supabase_service.dart';
 import '../../models/models.dart';
+import '../../utils/alerta_formatacao.dart';
 import '../../widgets/watermark_background.dart';
 import '../../services/admin_context_service.dart';
 import '../../services/trip_service.dart';
+import '../../services/veiculo_operador_service.dart';
 import '../../widgets/dashboard_charts.dart';
+import '../../services/tempo_real_service.dart';
+import '../../widgets/selo_sinal_sensor.dart';
+import '../../utils/medicao_atual.dart';
 import '../../widgets/responsive_layout.dart';
 
 class DashboardVeiculoScreen extends StatefulWidget {
@@ -22,7 +28,14 @@ class DashboardVeiculoScreen extends StatefulWidget {
   State<DashboardVeiculoScreen> createState() => _DashboardVeiculoScreenState();
 }
 
-class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
+class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> with OuveTempoReal {
+  // Leitura nova do ESP32, alerta ou viagem deste veículo: atualiza na hora.
+  @override
+  Iterable<String>? get idsEmTela => _selectedDevice == null ? const [] : [_selectedDevice!.id];
+
+  @override
+  void aoMudarNoBanco() => _atualizarSilencioso();
+
   final SupabaseService _supabase = SupabaseService();
   bool _isLoading = true;
   String _userRole = '';
@@ -35,11 +48,18 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
 
   bool _hasActiveTrip = false;
   String _activeTripDuration = '0h 0m';
+
+  /// Há leitura do sensor nos últimos 5 minutos (telemetria de fato chegando).
+  bool get _telemetriaRecente {
+    final r = _latestMedicao?.registradoEm;
+    return r != null && RelogioServidor.agora().difference(r).inMinutes < 5;
+  }
   TripInfo? _currentTripInfo;
   UsuarioModel? _currentPerfil;
   String? _currentUserEmail;
   List<double> _recentTemperatures = [];
   List<double> _recentVibrations = [];
+  List<double> _recentHumidities = [];
 
   @override
   void initState() {
@@ -47,6 +67,32 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _fetchData();
     });
+    _atualizacao = Timer.periodic(const Duration(seconds: 5), (_) => _atualizarSilencioso());
+  }
+
+  @override
+  void dispose() {
+    _atualizacao?.cancel();
+    super.dispose();
+  }
+
+  Timer? _atualizacao;
+  bool _atualizando = false;
+
+  /// Leituras do ESP32 chegam a cada poucos segundos: recarrega o veículo
+  /// exibido sem mostrar carregamento.
+  Future<void> _atualizarSilencioso() async {
+    final device = _selectedDevice;
+    if (_atualizando || _isLoading || device == null || !mounted) return;
+    _atualizando = true;
+    try {
+      await _loadTelemetryForDevice(device);
+      if (mounted && identical(device, _selectedDevice)) setState(() {});
+    } catch (e) {
+      debugPrint('Atualização automática do painel do veículo falhou: $e');
+    } finally {
+      _atualizando = false;
+    }
   }
 
   @override
@@ -150,6 +196,10 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
       // 2. Determinar o veículo selecionado
       if (argDevice != null) {
         _selectedDevice = devices.firstWhere((d) => d.id == argDevice!.id, orElse: () => argDevice!);
+      } else if (role == 'operador' && devices.isNotEmpty) {
+        // Operador: veículo da viagem em andamento > escolha salva > primeiro
+        final operadorId = (perfil?.id ?? '').trim().isNotEmpty ? perfil!.id : user.id;
+        _selectedDevice = await VeiculoOperadorService().resolver(operadorId, devices) ?? devices.first;
       } else if (devices.isNotEmpty) {
         _selectedDevice = devices.first;
       } else {
@@ -177,98 +227,63 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
   }
 
   Future<void> _loadTelemetryForDevice(DispositivoModel device) async {
-    DateTime agora = DateTime.now();
-    DateTime inicio = agora.subtract(const Duration(days: 30));
+    final DateTime agora = DateTime.now();
+    final DateTime inicio = agora.subtract(const Duration(days: 30));
 
     final isOperador = _userRole == 'operador';
     final user = _supabase.currentUser;
     final operatorId = _currentPerfil?.id ?? user?.id ?? '';
 
+    // Viagem real (tabela `viagens`): do operador logado ou, para admin e
+    // gerente, a do veículo exibido.
     TripInfo? tripInfo;
-    if (isOperador && operatorId.isNotEmpty) {
-      tripInfo = await TripService().getActiveTrip(operatorId);
-      _currentTripInfo = tripInfo;
+    if (isOperador) {
+      if (operatorId.isNotEmpty) tripInfo = await TripService().getActiveTrip(operatorId);
+    } else {
+      tripInfo = await TripService().getActiveTripByDevice(device.id);
     }
+    _currentTripInfo = tripInfo;
 
-    // Se for operador e a viagem NÃO estiver ativa:
-    // "quando o operador faz cadastro, a viajem não é pra estar iniciada...
-    // e é quando ele ta com a viajem iniciada que ele vai pega as informações"
+    // Operador sem viagem iniciada não vê as leituras (só durante a viagem).
     if (isOperador && tripInfo == null) {
       _hasActiveTrip = false;
       _activeTripDuration = '0h 0m';
       _latestMedicao = null;
       _recentTemperatures = [];
       _recentVibrations = [];
+      _recentHumidities = [];
       _alerts = [];
       return;
     }
 
-    // "e as informações do dashboard tem que ser sempre a mais recente"
-    final latestDirect = await _supabase.getLatestMedicao(device.id);
-    final medicoes = await _supabase.getMedicoesFiltro([device.id], inicio, agora);
-    final ocorrencias = await _supabase.getOcorrenciasFiltro([device.id], inicio, agora);
+    // Só as últimas leituras (o painel se atualiza a cada poucos segundos).
+    final telemetryResults = await Future.wait([
+      _supabase.getUltimasMedicoes(device.id, limite: 20),
+      _supabase.getOcorrenciasFiltro([device.id], inicio, agora),
+    ]);
+    final medicoes = telemetryResults[0] as List<MedicaoModel>;
+    final ocorrencias = telemetryResults[1] as List<OcorrenciaModel>;
     ocorrencias.sort((a, b) => (b.criadoEm ?? DateTime(1970)).compareTo(a.criadoEm ?? DateTime(1970)));
 
-    MedicaoModel? latest = latestDirect;
-    if (medicoes.isNotEmpty) {
-      medicoes.sort((a, b) => (b.registradoEm ?? DateTime(1970)).compareTo(a.registradoEm ?? DateTime(1970)));
-      if (latest == null) {
-        latest = medicoes.first;
-      } else if (medicoes.first.registradoEm != null && latest.registradoEm != null) {
-        if (medicoes.first.registradoEm!.isAfter(latest.registradoEm!)) {
-          latest = medicoes.first;
-        }
-      }
+    // Valor mais recente que chegou de cada grandeza (uma leitura falha do DHT22
+    // não apaga a temperatura/umidade da tela).
+    final MedicaoModel? latest = MedicaoAtual.combinar(medicoes);
+    final bool ativa = tripInfo != null;
+    final String duracaoStr = tripInfo?.formattedDuration ?? '0h 0m';
+
+    List<double> ultimos(Iterable<num?> v) {
+      final l = v.whereType<num>().map((e) => e.toDouble()).toList();
+      return l.length > 10 ? l.sublist(l.length - 10) : l;
     }
 
-    bool ativa = false;
-    String duracaoStr = '0h 0m';
-
-    if (isOperador && tripInfo != null) {
-      ativa = true;
-      duracaoStr = tripInfo.formattedDuration;
-    } else if (latest?.registradoEm != null) {
-      ativa = agora.difference(latest!.registradoEm!).inHours < 2;
-      if (ativa && medicoes.isNotEmpty) {
-        medicoes.sort((a, b) => (a.registradoEm ?? agora).compareTo(b.registradoEm ?? agora));
-        DateTime first = medicoes.first.registradoEm ?? agora;
-        int duracao = agora.difference(first).inMinutes;
-        duracaoStr = '${duracao ~/ 60}h ${duracao % 60}m';
-      }
-    }
-
-    List<double> recentTemps = [];
-    List<double> recentVibrations = [];
-    if (medicoes.isNotEmpty) {
-      final sortedCron = List<MedicaoModel>.from(medicoes);
-      sortedCron.sort((a, b) => (a.registradoEm ?? agora).compareTo(b.registradoEm ?? agora));
-      recentTemps = sortedCron
-          .map((m) => m.temperatura?.toDouble())
-          .whereType<double>()
-          .toList();
-      if (recentTemps.length > 10) {
-        recentTemps = recentTemps.sublist(recentTemps.length - 10);
-      }
-
-      recentVibrations = sortedCron
-          .map((m) => m.vibracao?.toDouble())
-          .whereType<double>()
-          .toList();
-      if (recentVibrations.length > 10) {
-        recentVibrations = recentVibrations.sublist(recentVibrations.length - 10);
-      }
-    }
-
-    if (recentTemps.isEmpty && latest?.temperatura != null) {
-      recentTemps.add(latest!.temperatura!.toDouble());
-    }
-    if (recentVibrations.isEmpty && latest?.vibracao != null) {
-      recentVibrations.add(latest!.vibracao!.toDouble());
-    }
+    final recentTemps = ultimos(medicoes.map((m) => m.temperatura));
+    final recentVibrations = ultimos(medicoes.map((m) => m.vibracao));
+    final recentHumidities = ultimos(medicoes.map((m) => m.umidade));
 
     _latestMedicao = latest;
     _recentTemperatures = recentTemps;
     _recentVibrations = recentVibrations;
+    _recentHumidities = recentHumidities;
     _alerts = ocorrencias.take(5).toList();
     _hasActiveTrip = ativa;
     _activeTripDuration = duracaoStr;
@@ -277,6 +292,24 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
   void _onSwitchDevice(DispositivoModel d) async {
     if (_userRole == 'admin') {
       AdminContextService().setDevice(d, frota: AdminContextService().selectedFrota);
+    }
+    if (_userRole == 'operador') {
+      // A viagem pertence a um veículo: durante a viagem não se troca de veículo
+      final viagem = _currentTripInfo;
+      if (viagem != null && viagem.deviceId.isNotEmpty && viagem.deviceId != d.id) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Finalize a viagem atual para trocar de veículo.'),
+            backgroundColor: Color(0xFFC23147),
+          ),
+        );
+        return;
+      }
+      final operadorId = _currentPerfil?.id ?? _supabase.currentUser?.id ?? '';
+      if (operadorId.isNotEmpty) {
+        await VeiculoOperadorService().salvarEscolha(operadorId, d.id);
+      }
+      if (!mounted) return;
     }
     setState(() {
       _selectedDevice = d;
@@ -316,6 +349,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
     if (_userRole == 'admin' && _selectedDevice == null) {
       return ResponsiveContentWrapper(
         maxWidth: 700,
+        centralizarVertical: true,
         child: _buildNoDeviceSelectedAdmin(),
       );
     }
@@ -324,6 +358,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
     if (_accessibleDevices.isEmpty && _selectedDevice == null) {
       return ResponsiveContentWrapper(
         maxWidth: 700,
+        centralizarVertical: true,
         child: _buildEmptyState(),
       );
     }
@@ -352,6 +387,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
           _buildHeader(context),
           const SizedBox(height: 12),
           _buildDeviceSelector(),
+          ..._buildSinalSensor(),
           if (_userRole == 'operador') ...[
             const SizedBox(height: 14),
             _buildOperatorTripSection(),
@@ -383,6 +419,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
           _buildHeader(context),
           const SizedBox(height: 14),
           _buildDeviceSelector(),
+          ..._buildSinalSensor(),
           const SizedBox(height: 18),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -580,10 +617,14 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
                 ),
               ),
               const SizedBox(width: 8),
-              const Flexible(
+              Flexible(
                 child: Text(
-                  'Telemetria ativa em tempo real',
-                  style: TextStyle(fontSize: 11, color: Color(0xFF2E7D32), fontWeight: FontWeight.bold),
+                  _telemetriaRecente ? 'Telemetria ativa em tempo real' : 'Aguardando telemetria do sensor',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: _telemetriaRecente ? const Color(0xFF2E7D32) : const Color(0xFFB26A00),
+                    fontWeight: FontWeight.bold,
+                  ),
                   overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.end,
                 ),
@@ -789,7 +830,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
   }
 
   Widget _buildHeader(BuildContext context) {
-    String roleText = (_userRole == 'admin' || _userRole == 'adm')
+    final String roleText = (_userRole == 'admin' || _userRole == 'adm')
         ? 'ADM'
         : (_userRole == 'gerente' ? 'GERENTE' : 'OPERADOR');
 
@@ -893,6 +934,15 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
     );
   }
 
+  /// Conexão do ESP32/Wokwi (operador sem viagem não vê leituras, então não vê o selo).
+  List<Widget> _buildSinalSensor() {
+    if (_selectedDevice == null || (_userRole == 'operador' && !_hasActiveTrip)) return const [];
+    return [
+      const SizedBox(height: 10),
+      SeloSinalSensor(ultimaLeitura: _latestMedicao?.registradoEm),
+    ];
+  }
+
   Widget _buildDeviceSelector() {
     final dev = _selectedDevice;
     final String devName = dev?.placaVeiculo ?? dev?.nomeDispositivo ?? 'Veículo';
@@ -924,7 +974,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
     }
 
     return PopupMenuButton<DispositivoModel>(
-      onSelected: (d) => _onSwitchDevice(d),
+      onSelected: _onSwitchDevice,
       itemBuilder: (ctx) => _accessibleDevices.map((d) {
         return PopupMenuItem<DispositivoModel>(
           value: d,
@@ -976,7 +1026,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
   }
 
   Widget _buildGpsQuickBanner() {
-    return Container(
+    return DecoratedBox(
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(14),
@@ -1044,7 +1094,8 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
 
     bool hasTemp = tempVal != null;
     bool inRange = hasTemp && tempVal >= minTemp && tempVal <= maxTemp;
-    String statusText = hasTemp ? (inRange ? 'Dentro do limite' : 'Fora do limite') : 'Dentro do limite';
+    String statusText = hasTemp ? (inRange ? 'Dentro do limite' : 'Fora do limite') : 'Sem leituras';
+    if (!hasTemp) inRange = true;
 
     if (_userRole == 'operador' && !_hasActiveTrip) {
       hasTemp = false;
@@ -1054,11 +1105,10 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
 
     final String tempDisplay = hasTemp && tempVal != null
         ? '${tempVal.toStringAsFixed(1).replaceAll('.', ',')}°C'
-        : '5,4°C';
+        : '--';
 
-    final List<double> chartPoints = _recentTemperatures.isNotEmpty
-        ? _recentTemperatures
-        : [5.0, 5.2, 4.8, 5.1, 4.9, 4.2, 5.4];
+    // Sem leituras o gráfico fica vazio (nada de valores de exemplo).
+    final List<double> chartPoints = hasTemp ? _recentTemperatures : const <double>[];
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -1143,21 +1193,23 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
     final dev = _selectedDevice;
     final med = _latestMedicao;
 
-    String lastTimeStr = '1 minuto(s) atrás';
+    String lastTimeStr = 'Sem leituras';
     if (_userRole == 'operador' && !_hasActiveTrip) {
       lastTimeStr = 'Não iniciada';
     } else if (med?.registradoEm != null) {
-      final diff = DateTime.now().difference(med!.registradoEm!);
+      final diff = RelogioServidor.agora().difference(med!.registradoEm!);
       if (diff.inMinutes < 60) {
         lastTimeStr = '${diff.inMinutes <= 0 ? 1 : diff.inMinutes} minuto(s) atrás';
-      } else {
+      } else if (diff.inHours < 24) {
         lastTimeStr = '${diff.inHours}h atrás';
+      } else {
+        lastTimeStr = '${diff.inDays} dia(s) atrás';
       }
     }
 
-    final String limitStr = dev?.temperaturaMaxima != null
-        ? '${dev!.temperaturaMaxima}°C'
-        : '8°C';
+    final String limitStr = (dev?.temperaturaMinima != null && dev?.temperaturaMaxima != null)
+        ? '${AlertaFormatacao.numero(dev!.temperaturaMinima!)} a ${AlertaFormatacao.numero(dev.temperaturaMaxima!)}°C'
+        : (dev?.temperaturaMaxima != null ? '${AlertaFormatacao.numero(dev!.temperaturaMaxima!)}°C' : '--');
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -1262,33 +1314,37 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
     final dev = _selectedDevice;
     final med = _latestMedicao;
 
-    final String umiStr = (_userRole == 'operador' && !_hasActiveTrip)
-        ? '32%'
-        : (med?.umidade != null ? '${med!.umidade}%' : '32%');
+    // Operador sem viagem iniciada não vê leituras; sem medição mostra "--".
+    final bool oculto = _userRole == 'operador' && !_hasActiveTrip;
+    final MedicaoModel? m = oculto ? null : med;
 
-    final bool isDoorClosed = med?.portaAberta == false || med?.portaAberta == null;
-    final String doorStatus = isDoorClosed ? 'Fechado' : 'Aberto';
-
-    final String batStr = (_userRole == 'operador' && !_hasActiveTrip)
-        ? '78%'
-        : (med?.bateria != null ? '${med!.bateria}%' : '78%');
-
-    final num? vibVal = med?.vibracao;
-    const double defaultVib = 0.25;
-    final double currentVib = (_userRole == 'operador' && !_hasActiveTrip)
-        ? 0.0
-        : (vibVal?.toDouble() ?? (_recentVibrations.isNotEmpty ? _recentVibrations.last : defaultVib));
-
-    final double limiteVib = (dev?.limiteVibracao ?? 2).toDouble();
-    final bool isVibAlert = (_userRole != 'operador' || _hasActiveTrip) && currentVib > limiteVib;
-
-    final String vibStr = (_userRole == 'operador' && !_hasActiveTrip)
-        ? '0,00 G'
-        : '${currentVib.toStringAsFixed(2).replaceAll('.', ',')} G';
-
-    final String vibStatusText = (_userRole == 'operador' && !_hasActiveTrip)
+    final num? umidade = m?.umidade;
+    final String umiStr = umidade != null ? '${AlertaFormatacao.numero(umidade)}%' : '--';
+    final num? umiMax = dev?.umidadeMaxima;
+    final num? umiMin = dev?.umidadeMinima;
+    final bool umiForaLimite = umidade != null &&
+        ((umiMax != null && umidade > umiMax) || (umiMin != null && umidade < umiMin));
+    final String umiStatus = oculto
         ? 'Não iniciada'
-        : (isVibAlert ? 'Alerta' : 'Estável');
+        : (umidade == null ? 'Sem leituras' : (umiForaLimite ? 'Fora do limite' : 'Dentro do limite'));
+
+    final bool semPorta = m?.portaAberta == null;
+    final bool isDoorClosed = m?.portaAberta != true;
+    final String doorStatus = oculto ? 'Não iniciada' : (semPorta ? 'Sem leituras' : (isDoorClosed ? 'Fechado' : 'Aberto'));
+
+    final String batStr = m?.bateria != null ? '${AlertaFormatacao.numero(m!.bateria!)}%' : '--';
+
+    final num? vibVal = m?.vibracao;
+    final double currentVib = vibVal?.toDouble() ?? 0.0;
+
+    final double limiteVib = (dev?.limiteVibracao ?? 6).toDouble();
+    final bool isVibAlert = vibVal != null && currentVib > limiteVib;
+
+    final String vibStr = vibVal != null ? '${AlertaFormatacao.numero(currentVib)} m/s²' : '--';
+
+    final String vibStatusText = oculto
+        ? 'Não iniciada'
+        : (vibVal == null ? 'Sem leituras' : (isVibAlert ? 'Alerta' : 'Estável'));
 
     return Column(
       children: [
@@ -1323,50 +1379,67 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
                         const SizedBox(width: 8),
                         const Expanded(
                           child: Text(
-                            'Nivel de umidade',
+                            'Nível de umidade',
                             style: TextStyle(color: Colors.black87, fontSize: 11, fontWeight: FontWeight.w600),
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 6),
-                    Text(
-                      umiStr,
-                      style: const TextStyle(
-                        color: Color(0xFFC23147),
-                        fontSize: 22,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const Spacer(),
-                    Wrap(
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 6,
-                      runSpacing: 4,
+                    const SizedBox(height: 4),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
+                        Text(
+                          umiStr,
+                          style: TextStyle(
+                            color: umiForaLimite ? const Color(0xFFC23147) : const Color(0xFF0288D1),
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                           decoration: BoxDecoration(
-                            color: const Color(0xFFC8E569),
+                            color: umiForaLimite ? const Color(0xFFFFCDD2) : const Color(0xFFC8E569),
                             borderRadius: BorderRadius.circular(4),
                           ),
-                          child: const Text(
-                            'Dentro do limite',
-                            style: TextStyle(fontSize: 8, fontWeight: FontWeight.bold, color: Color(0xFF2E7D32)),
+                          child: Text(
+                            umiStatus,
+                            style: TextStyle(
+                              fontSize: 8,
+                              fontWeight: FontWeight.bold,
+                              color: umiForaLimite ? const Color(0xFFC23147) : const Color(0xFF2E7D32),
+                            ),
                           ),
                         ),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text('Limite definido:', style: TextStyle(fontSize: 8, color: Colors.black54)),
-                            Text(
-                              '${dev?.umidadeMaxima ?? 40}%',
-                              style: const TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: Color(0xFFC23147)),
-                            ),
-                          ],
-                        ),
                       ],
+                    ),
+                    const SizedBox(height: 6),
+                    // Últimas leituras de umidade, com a linha do limite máximo.
+                    Expanded(
+                      child: Container(
+                        key: const Key('grafico_umidade'),
+                        width: double.infinity,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF8FAFC),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: CustomPaint(
+                          painter: VibrationMiniChartPainter(
+                            values: oculto ? const <double>[] : _recentHumidities,
+                            limit: (umiMax ?? 100).toDouble(),
+                            currentVibration: umidade?.toDouble(),
+                            corNormal: const Color(0xFF0288D1),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Limite definido: ${AlertaFormatacao.faixa(umiMin, umiMax, '%')}',
+                      style: const TextStyle(fontSize: 8, color: Colors.black54),
                     ),
                   ],
                 ),
@@ -1401,7 +1474,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
                         const SizedBox(width: 8),
                         const Expanded(
                           child: Text(
-                            'Nivel de vibração',
+                            'Nível de vibração',
                             style: TextStyle(color: Colors.black87, fontSize: 11, fontWeight: FontWeight.w600),
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -1450,9 +1523,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
                         ),
                         child: CustomPaint(
                           painter: VibrationMiniChartPainter(
-                            values: (_userRole == 'operador' && !_hasActiveTrip)
-                                ? [0.0, 0.0, 0.0]
-                                : (_recentVibrations.isNotEmpty ? _recentVibrations : null),
+                            values: oculto ? const <double>[] : _recentVibrations,
                             limit: limiteVib,
                             currentVibration: currentVib,
                           ),
@@ -1461,7 +1532,7 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      'Limite definido: ${limiteVib.toStringAsFixed(1)}G',
+                      'Limite definido: ${AlertaFormatacao.numero(limiteVib)} m/s²',
                       style: const TextStyle(fontSize: 8, color: Colors.black54),
                     ),
                   ],
@@ -1585,11 +1656,21 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
   }
 
   Widget _buildStatusBanner() {
-    final hasAlerts = _alerts.isNotEmpty;
-    final title = hasAlerts ? 'Atenção necessária' : 'Carga em condições normais';
+    // Só alertas de sensor ainda abertos pedem atenção (avisos de viagem e
+    // alertas resolvidos não).
+    final abertos = _alerts
+        .where((a) => !AlertaFormatacao.resolvido(a.status) && !AlertaFormatacao.informativo(a.tipo))
+        .length;
+    final hasAlerts = abertos > 0;
+    final semLeituras = _latestMedicao == null;
+    final title = hasAlerts
+        ? 'Atenção necessária'
+        : (semLeituras ? 'Aguardando dados do sensor' : 'Carga em condições normais');
     final subtitle = hasAlerts
-        ? '${_alerts.length} ocorrência(s) detectada(s)'
-        : 'Todos os parâmetros estão dentro dos limites';
+        ? '$abertos ocorrência(s) em aberto'
+        : (semLeituras
+            ? 'Nenhuma leitura recebida deste veículo ainda'
+            : 'Todos os parâmetros estão dentro dos limites');
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -1606,7 +1687,9 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
               borderRadius: BorderRadius.circular(10),
             ),
             child: Icon(
-              hasAlerts ? Icons.warning_amber_rounded : Icons.check_circle_outline_rounded,
+              hasAlerts
+                  ? Icons.warning_amber_rounded
+                  : (semLeituras ? Icons.sensors_off_outlined : Icons.check_circle_outline_rounded),
               color: hasAlerts ? const Color(0xFFC23147) : const Color(0xFF8DB600),
               size: 26,
             ),
@@ -1679,45 +1762,51 @@ class _DashboardVeiculoScreenState extends State<DashboardVeiculoScreen> {
           child: Column(
             children: _alerts.isNotEmpty
                 ? _alerts.take(3).map((alerta) {
-                    final isCritical = alerta.tipo?.toLowerCase().contains('crítico') == true;
+                    final isCritical = AlertaFormatacao.critico(alerta.tipo);
                     final time = alerta.criadoEm != null
                         ? '${alerta.criadoEm!.hour.toString().padLeft(2, '0')}:${alerta.criadoEm!.minute.toString().padLeft(2, '0')}'
-                        : '09:41';
+                        : '';
                     return Column(
                       children: [
                         _buildEventItem(
-                          icon: isCritical ? Icons.warning_amber_rounded : Icons.thermostat,
-                          title: alerta.tipo ?? 'Condições normais',
-                          detail1Label: 'Valor: ',
-                          detail1Val: alerta.valorRegistrado?.toString() ?? '5,4°C',
+                          icon: AlertaFormatacao.iconeViagem(alerta.tipo) ??
+                              (isCritical ? Icons.warning_amber_rounded : Icons.thermostat),
+                          title: AlertaFormatacao.titulo(alerta.tipo),
+                          detail1Label: '',
+                          detail1Val: AlertaFormatacao.detalhe(alerta),
                           time: time,
                         ),
                         if (alerta != _alerts.take(3).last) const Divider(height: 18, color: Colors.black12),
                       ],
                     );
                   }).toList()
-                : [
-                    _buildEventItem(
-                      icon: Icons.thermostat,
-                      title: 'Condições normais',
-                      detail1Label: 'Temperatura: ',
-                      detail1Val: '5,4°C',
-                      detail2Label: 'Umidade: ',
-                      detail2Val: '32%',
-                      time: '09:41',
-                    ),
-                    const Divider(height: 18, color: Colors.black12),
-                    _buildEventItem(
-                      icon: Icons.timeline,
-                      title: 'Impacto leve detectado',
-                      detail1Label: 'Intensidade: ',
-                      detail1Val: '1,8 g',
-                      time: '09:41',
-                    ),
-                  ],
+                : [_eventoSemAlertas()],
           ),
         ),
       ],
+    );
+  }
+
+  /// Sem alertas: mostra a última leitura real, ou que ainda não há eventos.
+  Widget _eventoSemAlertas() {
+    final m = (_userRole == 'operador' && !_hasActiveTrip) ? null : _latestMedicao;
+    if (m == null) {
+      return _buildEventItem(
+        icon: Icons.inbox_outlined,
+        title: 'Nenhum evento registrado',
+        detail1Label: 'Os eventos aparecem quando o sensor envia dados',
+        detail1Val: '',
+        time: '',
+      );
+    }
+    return _buildEventItem(
+      icon: Icons.thermostat,
+      title: 'Condições normais',
+      detail1Label: m.temperatura != null ? 'Temperatura: ' : null,
+      detail1Val: m.temperatura != null ? '${AlertaFormatacao.numero(m.temperatura!)}°C' : null,
+      detail2Label: m.umidade != null ? 'Umidade: ' : null,
+      detail2Val: m.umidade != null ? '${AlertaFormatacao.numero(m.umidade!)}%' : null,
+      time: AlertaFormatacao.dataHora(m.registradoEm).split(' ').last,
     );
   }
 
